@@ -42,8 +42,6 @@ class TestSparseBatchNorm:
 class TestSparsePooling:
     @pytest.mark.parametrize("mode", ["max", "avg"])
     def test_forward_cuda(self, mode):
-        if mode == "max":
-            pytest.skip("max pooling Triton kernel has known compilation issue")
         device = _cuda()
         sp = randn((16, 16, 16), batch_size=2, nnz=50, channels=4, device=device)
         out = sparse_pooling(sp, kernel_size=2, padding=0, stride=2, mode=mode)
