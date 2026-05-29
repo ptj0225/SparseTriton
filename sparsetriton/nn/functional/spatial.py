@@ -82,8 +82,8 @@ class SparsePoolingFunction(torch.autograd.Function):
             elif MODE == 1:
                 tl.atomic_add(target_ptr, val, mask=op_mask)
 
-        add_val = tl.where(active, 1, 0)
-        tl.atomic_add(add_cnt_ptr + out_idx, add_val, active)
+                add_val = tl.where(active, 1, 0)
+                tl.atomic_add(add_cnt_ptr + out_idx, add_val, active)
 
     @staticmethod
     def forward(
