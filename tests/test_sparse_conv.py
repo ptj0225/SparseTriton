@@ -192,3 +192,41 @@ class TestSubmanifoldConv3D:
         assert isinstance(st_out, SparseTensor)
         assert st_out.F.shape[1] == C_out
         assert torch.isfinite(st_out.F).all()
+
+
+class TestOutputCoordDeterminism:
+    """Non-submanifold output coordinates must be sorted and identical across runs."""
+
+    @pytest.mark.parametrize("transposed, stride", [(False, 1), (False, 2), (True, 2)])
+    def test_sorted_and_deterministic(self, transposed, stride):
+        device = _cuda()
+        from sparsetriton.nn.functional.conv.kmap import build_out_coords
+        from sparsetriton.utils.hash import flatten_coord
+
+        torch.manual_seed(0)
+        sp = randn((16, 16, 16), batch_size=2, channels=4, nnz=300, device=device)
+
+        results = [
+            build_out_coords(
+                sp.C, sp.spatial_shape, kernel_size=3, stride=stride,
+                dilation=1, padding=1, transposed=transposed, submanifold=False,
+            )[0]
+            for _ in range(3)
+        ]
+        for other in results[1:]:
+            assert torch.equal(results[0], other)
+
+        keys = flatten_coord(results[0])
+        assert torch.all(keys[1:] > keys[:-1]), "coords must be strictly sorted (unique)"
+
+    def test_spatial_shape_is_host_tuple(self):
+        device = _cuda()
+        from sparsetriton.nn.functional.conv.kmap import build_out_coords
+
+        sp = randn((16, 16, 16), batch_size=1, channels=4, nnz=20, device=device)
+        _, new_shape, _ = build_out_coords(
+            sp.C, sp.spatial_shape, kernel_size=3, stride=2,
+            dilation=1, padding=1, submanifold=False,
+        )
+        assert isinstance(new_shape, tuple)
+        assert all(isinstance(s, int) for s in new_shape)
