@@ -22,7 +22,7 @@ from sparsetriton.config import get_coords_dtype
 from sparsetriton.utils.hash import HashTable
 from sparsetriton.utils.to_dense import to_dense
 
-__all__ = ["SparseTensor", "randn"]
+__all__ = ["SparseTensor", "cat", "from_dense", "randn"]
 
 
 class TensorCache:
@@ -217,6 +217,61 @@ class SparseTensor:
         """
         self.coords = coords.to(get_coords_dtype())
 
+    @property
+    def device(self) -> torch.device:
+        """Device of the feature tensor.
+
+        Example:
+            >>> import torch
+            >>> from sparsetriton import SparseTensor
+            >>> sp = SparseTensor(torch.randn(1, 2), torch.tensor([[0, 0, 0, 0]]))
+            >>> sp.device.type
+            'cpu'
+        """
+        return self.feats.device
+
+    @property
+    def dtype(self) -> torch.dtype:
+        """Dtype of the feature tensor.
+
+        Example:
+            >>> import torch
+            >>> from sparsetriton import SparseTensor
+            >>> sp = SparseTensor(torch.randn(1, 2), torch.tensor([[0, 0, 0, 0]]))
+            >>> sp.dtype == torch.float32
+            True
+        """
+        return self.feats.dtype
+
+    @property
+    def requires_grad(self) -> bool:
+        """Whether the feature tensor requires gradients."""
+        return self.feats.requires_grad
+
+    def requires_grad_(self, mode: bool = True) -> "SparseTensor":
+        """Set ``requires_grad`` on the feature tensor in place.
+
+        Returns:
+            SparseTensor: self
+        """
+        self.feats.requires_grad_(mode)
+        return self
+
+    def detach(self) -> "SparseTensor":
+        """Return a new SparseTensor with features detached from the autograd graph.
+
+        Coordinates, spatial shape, batch size, and cache are shared.
+
+        Example:
+            >>> import torch
+            >>> from sparsetriton import SparseTensor
+            >>> feats = torch.randn(2, 3, requires_grad=True)
+            >>> coords = torch.tensor([[0, 0, 0, 0], [0, 0, 0, 1]])
+            >>> SparseTensor(feats, coords).detach().requires_grad
+            False
+        """
+        return SparseTensor(self.feats.detach(), self.coords, self.spatial_shape, self.batch_size, self._cache)
+
     def to(self, device: Union[str, torch.device], non_blocking: bool = False) -> "SparseTensor":
         """Move tensor to specified device.
 
@@ -381,16 +436,140 @@ class SparseTensor:
             >>> result = sp1 + sp2
         """
         if isinstance(other, SparseTensor):
-            if not torch.equal(self.coords, other.coords):
-                raise ValueError(
-                    "SparseTensor addition requires both tensors to have identical "
-                    "coordinates in the same row order. Adding tensors with different "
-                    "coordinate sets (or orderings) would silently mix features of "
-                    "unrelated voxels."
-                )
+            self._check_same_coords(other, "addition")
             return self.replace(self.feats + other.feats)
         else:
             raise NotImplementedError("Addition with dense tensors not yet supported")
+
+    def _check_same_coords(self, other: "SparseTensor", op: str) -> None:
+        """Raise if the two tensors do not share identical coordinate rows."""
+        if not torch.equal(self.coords, other.coords):
+            raise ValueError(
+                f"SparseTensor {op} requires both tensors to have identical "
+                "coordinates in the same row order. Mixing tensors with different "
+                "coordinate sets (or orderings) would silently combine features of "
+                "unrelated voxels."
+            )
+
+    def __mul__(self, other: Union["SparseTensor", torch.Tensor, int, float]) -> "SparseTensor":
+        """Element-wise multiplication.
+
+        Supports another SparseTensor with identical coordinates, a Python
+        scalar, or a broadcastable tensor (e.g. per-channel scale of shape (C,)).
+
+        Example:
+            >>> import torch
+            >>> from sparsetriton import SparseTensor
+            >>> sp = SparseTensor(torch.ones(2, 3), torch.tensor([[0, 0, 0, 0], [0, 0, 0, 1]]))
+            >>> (sp * 2.0).feats[0, 0].item()
+            2.0
+        """
+        if isinstance(other, SparseTensor):
+            self._check_same_coords(other, "multiplication")
+            return self.replace(self.feats * other.feats)
+        if isinstance(other, (int, float)) or torch.is_tensor(other):
+            return self.replace(self.feats * other)
+        return NotImplemented
+
+    def __rmul__(self, other: Union[torch.Tensor, int, float]) -> "SparseTensor":
+        return self.__mul__(other)
+
+    def __getitem__(self, batch_idx: int) -> "SparseTensor":
+        """Extract a single batch sample as a new SparseTensor.
+
+        The returned tensor has ``batch_size=1`` and batch indices reset to 0.
+        Feature rows stay connected to the autograd graph.
+
+        Args:
+            batch_idx: Batch index in ``[0, batch_size)``. Negative indices
+                follow Python semantics.
+
+        Example:
+            >>> import torch
+            >>> from sparsetriton import SparseTensor
+            >>> coords = torch.tensor([[0, 0, 0, 0], [1, 1, 1, 1]])
+            >>> sp = SparseTensor(torch.randn(2, 3), coords)
+            >>> sample = sp[1]
+            >>> sample.batch_size, sample.coords[0, 0].item()
+            (1, 0)
+        """
+        if not isinstance(batch_idx, int):
+            raise TypeError(f"SparseTensor indices must be integers, got {type(batch_idx).__name__}")
+        if batch_idx < 0:
+            batch_idx += self.batch_size
+        if not 0 <= batch_idx < self.batch_size:
+            raise IndexError(f"batch index {batch_idx} out of range for batch_size {self.batch_size}")
+
+        mask = self.coords[:, 0] == batch_idx
+        coords = self.coords[mask].clone()
+        coords[:, 0] = 0
+        return SparseTensor(self.feats[mask], coords, self.spatial_shape, batch_size=1)
+
+
+def cat(tensors: List["SparseTensor"]) -> "SparseTensor":
+    """Concatenate SparseTensors along the channel dimension.
+
+    All tensors must share identical coordinates in the same row order
+    (the typical U-Net skip-connection case).
+
+    Args:
+        tensors: Non-empty list of SparseTensors with identical coordinates
+
+    Returns:
+        SparseTensor: Tensor with features concatenated along dim 1
+
+    Raises:
+        ValueError: If the list is empty or coordinates differ
+
+    Example:
+        >>> import torch
+        >>> from sparsetriton import SparseTensor, cat
+        >>> coords = torch.tensor([[0, 0, 0, 0], [0, 0, 0, 1]])
+        >>> a = SparseTensor(torch.randn(2, 3), coords)
+        >>> b = SparseTensor(torch.randn(2, 5), coords)
+        >>> cat([a, b]).feats.shape
+        torch.Size([2, 8])
+    """
+    if len(tensors) == 0:
+        raise ValueError("cat expects a non-empty list of SparseTensors")
+    first = tensors[0]
+    for other in tensors[1:]:
+        first._check_same_coords(other, "concatenation")
+    return first.replace(torch.cat([t.feats for t in tensors], dim=1))
+
+
+def from_dense(tensor: torch.Tensor) -> "SparseTensor":
+    """Convert a dense tensor to a SparseTensor.
+
+    Voxels where all channels are zero are dropped. This is the inverse of
+    :meth:`SparseTensor.dense` (up to the zero-voxel convention).
+
+    Args:
+        tensor: Dense tensor of shape (B, X, Y, Z, C)
+
+    Returns:
+        SparseTensor: Sparse tensor with coordinates sorted by (batch, x, y, z)
+
+    Example:
+        >>> import torch
+        >>> from sparsetriton import from_dense
+        >>> dense = torch.zeros(2, 4, 4, 4, 3)
+        >>> dense[0, 1, 2, 3] = 1.0
+        >>> sp = from_dense(dense)
+        >>> sp.coords.tolist()
+        [[0, 1, 2, 3]]
+    """
+    if tensor.ndim != 5:
+        raise ValueError(f"from_dense expects a (B, X, Y, Z, C) tensor, got shape {tuple(tensor.shape)}")
+    active = tensor.ne(0).any(dim=-1)
+    coords = active.nonzero()  # (N, 4), already sorted by (batch, x, y, z)
+    feats = tensor[active]
+    return SparseTensor(
+        feats,
+        coords,
+        spatial_shape=tuple(tensor.shape[1:4]),
+        batch_size=tensor.shape[0],
+    )
 
 
 def randn(
