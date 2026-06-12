@@ -24,7 +24,7 @@ from sparsetriton import SparseTensor
 from sparsetriton.nn import functional as F
 from sparsetriton.utils import make_ntuple
 
-__all__ = ["SparseConv3D", "SubMConv3D", "SparseConvTransposed3D"]
+__all__ = ["SparseConv3D", "SubMConv3D", "SparseConvTransposed3D", "SparseInverseConv3D"]
 
 
 class SparseConv3DBase(nn.Module):
@@ -363,4 +363,83 @@ class SparseConvTransposed3D(SparseConv3DBase):
             bias=bias,
             subm=False,
             transposed=True,
+        )
+
+
+class SparseInverseConv3D(SparseConv3DBase):
+    """Inverse 3D sparse convolution (spconv's ``SparseInverseConv3d``).
+
+    Inverts a previous downsampling convolution with the same geometry: the
+    output coordinates are exactly those of a reference tensor (the input of
+    the conv being inverted), which U-Net decoders use to restore the
+    encoder's sparsity pattern. Unlike :class:`SparseConvTransposed3D`, no
+    new coordinates are generated.
+
+    The reference tensor is passed at call time: ``layer(x, ref)``.
+
+    Example:
+        >>> import torch
+        >>> from sparsetriton import randn
+        >>> from sparsetriton.nn.modules import SparseConv3D, SparseInverseConv3D
+        >>> sp = randn((10, 10, 10), batch_size=1, nnz=30, channels=4, device="cpu")
+        >>> down = SparseConv3D(4, 8, kernel_size=3, stride=2, padding=1)
+        >>> up = SparseInverseConv3D(8, 4, kernel_size=3, stride=2, padding=1)
+        >>> # On GPU: out = up(down(sp), sp); out.coords == sp.coords
+        >>> up.kernel_size
+        (3, 3, 3)
+    """
+
+    def __init__(
+        self,
+        in_channels: int,
+        out_channels: int,
+        kernel_size: Union[int, Tuple[int, int, int]] = 3,
+        stride: Union[int, Tuple[int, int, int]] = 1,
+        padding: Union[int, Tuple[int, int, int]] = 0,
+        dilation: Union[int, Tuple[int, int, int]] = 1,
+        bias: bool = True,
+    ):
+        """Initialize an inverse sparse 3D convolution layer.
+
+        Args:
+            in_channels: Number of input feature channels
+            out_channels: Number of output feature channels
+            kernel_size: Kernel size of the conv being inverted (int or tuple of 3)
+            stride: Stride of the conv being inverted (int or tuple of 3)
+            padding: Padding of the conv being inverted (int or tuple of 3)
+            dilation: Dilation of the conv being inverted (int or tuple of 3)
+            bias: Whether to include a bias term
+        """
+        super().__init__(
+            in_channels=in_channels,
+            out_channels=out_channels,
+            kernel_size=kernel_size,
+            stride=stride,
+            padding=padding,
+            dilation=dilation,
+            bias=bias,
+            subm=False,
+            transposed=True,
+        )
+
+    def forward(self, input: SparseTensor, ref: SparseTensor) -> SparseTensor:
+        """Forward pass of inverse sparse convolution.
+
+        Args:
+            input: Input sparse tensor (decoder feature)
+            ref: Reference tensor whose coordinates the output restores
+                (the input of the conv being inverted)
+
+        Returns:
+            SparseTensor: Output sparse tensor with ``ref``'s coordinates
+        """
+        return F.conv.sparse_inverse_conv3d(
+            tensor=input,
+            weight=self.weight,
+            kernel_size=self.kernel_size,
+            ref=ref,
+            bias=self.bias,
+            stride=self.stride,
+            dilation=self.dilation,
+            padding=self.padding,
         )

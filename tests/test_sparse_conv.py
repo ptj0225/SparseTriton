@@ -3,7 +3,7 @@ import torch
 import torch.nn.functional as F
 
 from sparsetriton import SparseTensor, randn
-from sparsetriton.nn.functional import sparse_conv3d
+from sparsetriton.nn.functional import sparse_conv3d, sparse_inverse_conv3d
 
 torch.backends.cuda.matmul.allow_tf32 = False
 torch.backends.cudnn.allow_tf32 = False
@@ -350,6 +350,102 @@ class TestNonCubicKernels:
         from sparsetriton.nn.modules import SubMConv3D
         with pytest.raises(ValueError, match="stride=1"):
             SubMConv3D(4, 8, kernel_size=3, stride=2)
+
+
+class TestSparseInverseConv:
+    """Inverse conv must restore the reference coordinates exactly and match
+    a dense transposed conv evaluated at those positions."""
+
+    def _dense_inverse_ref(self, down, ref, weight, kernel_size, stride, padding):
+        kx, ky, kz = kernel_size
+        C_in, C_out = weight.shape[1], weight.shape[2]
+        w_torch = weight.view(kx, ky, kz, C_in, C_out).permute(3, 4, 0, 1, 2).contiguous()
+        dense_in = down.dense().permute(0, 4, 1, 2, 3).contiguous()
+        out_pad = tuple(
+            r - ((i - 1) * s + (k - 1) - 2 * p + 1)
+            for r, i, k, s, p in zip(ref.spatial_shape, down.spatial_shape, kernel_size, stride, padding)
+        )
+        dense_out = F.conv_transpose3d(
+            dense_in, w_torch, stride=stride, padding=padding, output_padding=out_pad
+        ).permute(0, 2, 3, 4, 1)
+        c = ref.coords.long()
+        return dense_out[c[:, 0], c[:, 1], c[:, 2], c[:, 3]]
+
+    @pytest.mark.parametrize("algo_name", ["PrecomputedNeighborGEMM", "ImplicitHashFlyGEMM"])
+    def test_restores_ref_coords_and_values(self, algo_name):
+        device = _cuda()
+        from sparsetriton.config import ConvAlgo, get_conv_algo, set_conv_algo
+        old = get_conv_algo()
+        set_conv_algo(getattr(ConvAlgo, algo_name))
+        try:
+            torch.manual_seed(0)
+            sp0 = randn((10, 10, 10), batch_size=2, channels=4, nnz=60, device=device)
+            w_down = torch.rand(27, 4, 8, device=device) / 27
+            down = sparse_conv3d(sp0, w_down, kernel_size=3, stride=2, padding=1, submanifold=False)
+
+            w_up = torch.rand(27, 8, 4, device=device) / 27
+            out = sparse_inverse_conv3d(down, w_up, kernel_size=3, ref=sp0, stride=2, padding=1)
+
+            assert torch.equal(out.coords, sp0.coords)
+            assert tuple(out.spatial_shape) == tuple(sp0.spatial_shape)
+            expected = self._dense_inverse_ref(down, sp0, w_up, (3, 3, 3), (2, 2, 2), (1, 1, 1))
+            torch.testing.assert_close(out.feats, expected, atol=1e-4, rtol=1e-4)
+        finally:
+            set_conv_algo(old)
+
+    def test_non_cubic_inverse(self):
+        device = _cuda()
+        torch.manual_seed(1)
+        kernel_size, stride, padding = (1, 3, 3), (1, 2, 2), (0, 1, 1)
+        sp0 = randn((6, 10, 10), batch_size=2, channels=4, nnz=50, device=device)
+        w_down = torch.rand(9, 4, 8, device=device) / 9
+        down = sparse_conv3d(
+            sp0, w_down, kernel_size=kernel_size, stride=stride, padding=padding, submanifold=False
+        )
+
+        w_up = torch.rand(9, 8, 4, device=device) / 9
+        out = sparse_inverse_conv3d(
+            down, w_up, kernel_size=kernel_size, ref=sp0, stride=stride, padding=padding
+        )
+
+        assert torch.equal(out.coords, sp0.coords)
+        expected = self._dense_inverse_ref(down, sp0, w_up, kernel_size, stride, padding)
+        torch.testing.assert_close(out.feats, expected, atol=1e-4, rtol=1e-4)
+
+    def test_backward(self):
+        device = _cuda()
+        torch.manual_seed(2)
+        sp0 = randn((10, 10, 10), batch_size=1, channels=4, nnz=40, device=device)
+        w_down = torch.rand(27, 4, 8, device=device) / 27
+        down = sparse_conv3d(sp0, w_down, kernel_size=3, stride=2, padding=1, submanifold=False)
+
+        feats = down.F.detach().clone().requires_grad_(True)
+        down.F = feats
+        w_up = (torch.rand(27, 8, 4, device=device) / 27).requires_grad_(True)
+        out = sparse_inverse_conv3d(down, w_up, kernel_size=3, ref=sp0, stride=2, padding=1)
+        out.feats.pow(2).sum().backward()
+        assert feats.grad is not None and torch.isfinite(feats.grad).all()
+        assert w_up.grad is not None and torch.isfinite(w_up.grad).all()
+
+    def test_geometry_mismatch_raises(self):
+        device = _cuda()
+        sp0 = randn((10, 10, 10), batch_size=1, channels=4, nnz=40, device=device)
+        w_down = torch.rand(27, 4, 8, device=device)
+        down = sparse_conv3d(sp0, w_down, kernel_size=3, stride=2, padding=1, submanifold=False)
+        w_up = torch.rand(27, 8, 4, device=device)
+        with pytest.raises(ValueError, match="geometry mismatch"):
+            sparse_inverse_conv3d(down, w_up, kernel_size=3, ref=sp0, stride=2, padding=0)
+
+    def test_module_roundtrip(self):
+        device = _cuda()
+        from sparsetriton.nn.modules import SparseConv3D, SparseInverseConv3D
+        torch.manual_seed(3)
+        sp0 = randn((10, 10, 10), batch_size=2, channels=4, nnz=60, device=device)
+        downm = SparseConv3D(4, 8, kernel_size=3, stride=2, padding=1).to(device)
+        upm = SparseInverseConv3D(8, 4, kernel_size=3, stride=2, padding=1).to(device)
+        out = upm(downm(sp0), sp0)
+        assert torch.equal(out.coords, sp0.coords)
+        assert out.feats.shape == sp0.feats.shape
 
 
 class TestNeighborCache:
