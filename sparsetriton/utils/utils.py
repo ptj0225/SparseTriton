@@ -10,8 +10,9 @@ Example:
     (1, 2, 3, 4)
 """
 
+from typing import Any, List, Tuple, Union
+
 import torch
-from typing import Union, Tuple, List, Any
 
 
 def make_ntuple(value: Union[int, float, Tuple[Any, ...], List[Any]], n: int) -> Tuple[Any, ...]:
@@ -45,3 +46,34 @@ def make_ntuple(value: Union[int, float, Tuple[Any, ...], List[Any]], n: int) ->
         return tuple(value for _ in range(n))
     else:
         raise TypeError(f"Expected int, float, tuple, or list, got {type(value)}")
+
+
+def require_gpu(tensor: torch.Tensor, op_name: str) -> None:
+    """Raise a clear error when a Triton-backed op receives a CPU tensor.
+
+    Triton kernels can only be launched on GPU (CUDA/ROCm) devices. Without
+    this guard, CPU inputs fail deep inside the Triton runtime with an
+    opaque pointer error.
+
+    Args:
+        tensor: Tensor whose device is checked
+        op_name: Operation name used in the error message
+
+    Raises:
+        RuntimeError: If the tensor lives on the CPU
+    """
+    if tensor.device.type == "cpu":
+        raise RuntimeError(
+            f"{op_name} is implemented with Triton kernels and requires tensors on a "
+            f"GPU (CUDA/ROCm) device, but got a CPU tensor. "
+            f"Move the input to a GPU first, e.g. tensor.to('cuda')."
+        )
+
+
+def allow_tf32() -> bool:
+    """Whether conv GEMM kernels may use TF32 for fp32 inputs.
+
+    Follows ``torch.backends.cudnn.allow_tf32`` (the switch governing cuDNN
+    convolutions, which sparse conv replaces). ROCm has no TF32 path.
+    """
+    return torch.version.hip is None and torch.backends.cudnn.allow_tf32

@@ -1,3 +1,3 @@
 from . import functional
-from .modules import *
 from .backbones import *
+from .modules import *

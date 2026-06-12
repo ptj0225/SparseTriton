@@ -4,9 +4,11 @@ This module provides sparse convolution kernels that use pre-computed
 neighbor indices instead of on-the-fly hash lookup for better performance.
 """
 
+import torch
 import triton
 import triton.language as tl
-import torch
+
+from sparsetriton.utils.utils import allow_tf32
 
 _ROCM_MODE = torch.version.hip is not None
 
@@ -69,11 +71,11 @@ _BWD_WEIGHT_CONFIGS = [
 def precomputed_fwd_kernel(
     features_ptr, weights_ptr, out_ptr,
     neighbor_indices_ptr,  # (N_out, K_vol) - precomputed neighbor indices
-    N_out, C_in, C_out, K_VOL: tl.constexpr,
+    N_out, C_in, C_out, K_VOL: tl.constexpr, ALLOW_TF32: tl.constexpr,
     BLOCK_SIZE_N: tl.constexpr, BLOCK_SIZE_C_OUT: tl.constexpr, BLOCK_SIZE_C_IN: tl.constexpr,
 ):
     """Forward kernel using pre-computed neighbor indices.
-    
+
     Optimized with:
     - Weight pipelining via num_stages
     - Efficient feature gathering
@@ -84,7 +86,7 @@ def precomputed_fwd_kernel(
 
     off_n = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
     off_cout = pid_cout * BLOCK_SIZE_C_OUT + tl.arange(0, BLOCK_SIZE_C_OUT)
-    
+
     mask_n = off_n < N_out
     mask_cout = off_cout < C_out
 
@@ -94,10 +96,10 @@ def precomputed_fwd_kernel(
         # Load neighbor indices for this kernel position
         neighbor_idx = tl.load(neighbor_indices_ptr + off_n * K_VOL + k, mask=mask_n, other=-1)
         valid_mask = (neighbor_idx >= 0) & mask_n
-        
+
         # Early skip if no valid neighbors in this block
         # (Triton will optimize this out if all threads have valid neighbors)
-        
+
         for c_in_off in range(0, C_in, BLOCK_SIZE_C_IN):
             off_cin = c_in_off + tl.arange(0, BLOCK_SIZE_C_IN)
             mask_cin = off_cin < C_in
@@ -120,7 +122,7 @@ def precomputed_fwd_kernel(
                 other=0.0
             )
 
-            acc = tl.dot(f_tile, w_tile, acc=acc)
+            acc = tl.dot(f_tile, w_tile, acc=acc, input_precision="tf32" if ALLOW_TF32 else "ieee")
 
     out_off = off_n[:, None] * C_out + off_cout[None, :]
     tl.store(out_ptr + out_off, acc.to(out_ptr.dtype.element_ty), mask=mask_n[:, None] & mask_cout[None, :])
@@ -135,7 +137,7 @@ def precomputed_fwd_kernel(
 def precomputed_bwd_feat_kernel(
     d_out_ptr, weights_ptr, d_features_ptr,
     neighbor_indices_ptr,
-    N_out, C_in, C_out, K_VOL: tl.constexpr,
+    N_out, C_in, C_out, K_VOL: tl.constexpr, ALLOW_TF32: tl.constexpr,
     BLOCK_SIZE_N: tl.constexpr, BLOCK_SIZE_C_IN: tl.constexpr, BLOCK_SIZE_C_OUT: tl.constexpr,
 ):
     """Backward kernel for features using pre-computed neighbor indices."""
@@ -151,30 +153,30 @@ def precomputed_bwd_feat_kernel(
     for k in range(K_VOL):
         neighbor_idx = tl.load(neighbor_indices_ptr + off_n * K_VOL + k, mask=mask_n, other=-1)
         valid_mask = (neighbor_idx >= 0) & mask_n
-        
+
         acc = tl.zeros((BLOCK_SIZE_N, BLOCK_SIZE_C_IN), dtype=tl.float32)
-        
+
         for c_out_off in range(0, C_out, BLOCK_SIZE_C_OUT):
             off_cout = c_out_off + tl.arange(0, BLOCK_SIZE_C_OUT)
             mask_cout = off_cout < C_out
-            
+
             do_tile = tl.load(
                 d_out_ptr + off_n[:, None] * C_out + off_cout[None, :],
                 mask=mask_n[:, None] & mask_cout[None, :],
                 other=0.0
             )
-            
+
             w_tile = tl.load(
                 weights_ptr + (k * C_in * C_out) + (off_cin[:, None] * C_out + off_cout[None, :]),
                 mask=mask_cin[:, None] & mask_cout[None, :],
                 other=0.0
             )
-            acc = tl.dot(do_tile, tl.trans(w_tile), acc=acc)
-        
+            acc = tl.dot(do_tile, tl.trans(w_tile), acc=acc, input_precision="tf32" if ALLOW_TF32 else "ieee")
+
         # Scatter gradients using atomic add
         neighbor_idx_safe = tl.where(valid_mask, neighbor_idx, 0)
         target_ptrs = d_features_ptr + neighbor_idx_safe[:, None] * C_in + off_cin[None, :]
-        tl.atomic_add(target_ptrs, acc.to(d_out_ptr.dtype.element_ty), mask=valid_mask[:, None] & mask_cin[None, :])
+        tl.atomic_add(target_ptrs, acc.to(d_features_ptr.dtype.element_ty), mask=valid_mask[:, None] & mask_cin[None, :])
 
 
 @triton.autotune(
@@ -186,7 +188,7 @@ def precomputed_bwd_feat_kernel(
 def precomputed_bwd_weight_kernel(
     features_ptr, d_out_ptr, d_weights_ptr,
     neighbor_indices_ptr,
-    N_out, C_in, C_out, K_VOL: tl.constexpr,
+    N_out, C_in, C_out, K_VOL: tl.constexpr, ALLOW_TF32: tl.constexpr,
     BLOCK_SIZE_N: tl.constexpr, BLOCK_SIZE_C_IN: tl.constexpr, BLOCK_SIZE_C_OUT: tl.constexpr,
 ):
     """Backward kernel for weights using pre-computed neighbor indices."""
@@ -197,42 +199,42 @@ def precomputed_bwd_weight_kernel(
     num_pid_cout = (C_out + BLOCK_SIZE_C_OUT - 1) // BLOCK_SIZE_C_OUT
     pid_cin = pid_c // num_pid_cout
     pid_cout = pid_c % num_pid_cout
-    
+
     off_cin = pid_cin * BLOCK_SIZE_C_IN + tl.arange(0, BLOCK_SIZE_C_IN)
     off_cout = pid_cout * BLOCK_SIZE_C_OUT + tl.arange(0, BLOCK_SIZE_C_OUT)
-    
+
     mask_cin = off_cin < C_in
     mask_cout = off_cout < C_out
-    
+
     off_n = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
     mask_n = off_n < N_out
-    
+
     neighbor_idx = tl.load(neighbor_indices_ptr + off_n * K_VOL + pid_k, mask=mask_n, other=-1)
     valid_mask = (neighbor_idx >= 0) & mask_n
-    
+
     neighbor_idx_safe = tl.where(valid_mask, neighbor_idx, 0)
-    
+
     f_tile = tl.load(
         features_ptr + neighbor_idx_safe[:, None] * C_in + off_cin[None, :],
         mask=valid_mask[:, None] & mask_cin[None, :],
         other=0.0
     )
-    
+
     do_tile = tl.load(
         d_out_ptr + off_n[:, None] * C_out + off_cout[None, :],
         mask=valid_mask[:, None] & mask_cout[None, :],
         other=0.0
     )
-    
-    acc = tl.dot(tl.trans(f_tile), do_tile)
-    
+
+    acc = tl.dot(tl.trans(f_tile), do_tile, input_precision="tf32" if ALLOW_TF32 else "ieee")
+
     w_offset = (pid_k * C_in * C_out) + (off_cin[:, None] * C_out + off_cout[None, :])
     tl.atomic_add(d_weights_ptr + w_offset, acc.to(d_weights_ptr.dtype.element_ty), mask=mask_cin[:, None] & mask_cout[None, :])
 
 
 class ConvPrecomputedNeighborGEMM(torch.autograd.Function):
     """Sparse convolution using pre-computed neighbor indices."""
-    
+
     @staticmethod
     def forward(ctx, features, weights, neighbor_indices):
         """
@@ -244,18 +246,18 @@ class ConvPrecomputedNeighborGEMM(torch.autograd.Function):
         N_in, C_in = features.shape
         K, _, C_out = weights.shape
         N_out = neighbor_indices.shape[0]
-        
+
         features = features.contiguous()
         weights = weights.contiguous()
         neighbor_indices = neighbor_indices.contiguous()
-        
+
         out_features = torch.zeros((N_out, C_out), device=features.device, dtype=features.dtype)
-        
+
         grid = lambda META: (
             triton.cdiv(N_out, META['BLOCK_SIZE_N']),
             triton.cdiv(C_out, META['BLOCK_SIZE_C_OUT'])
         )
-        
+
         precomputed_fwd_kernel[grid](
             features_ptr=features,
             weights_ptr=weights,
@@ -265,16 +267,17 @@ class ConvPrecomputedNeighborGEMM(torch.autograd.Function):
             C_in=C_in,
             C_out=C_out,
             K_VOL=K,
+            ALLOW_TF32=allow_tf32(),
         )
-        
+
         ctx.save_for_backward(features, weights, neighbor_indices)
         ctx.K = K
         ctx.C_in = C_in
         ctx.C_out = C_out
         ctx.N_out = N_out
-        
+
         return out_features
-    
+
     @staticmethod
     def backward(ctx, grad_output):
         features, weights, neighbor_indices = ctx.saved_tensors
@@ -282,43 +285,54 @@ class ConvPrecomputedNeighborGEMM(torch.autograd.Function):
         C_in = ctx.C_in
         C_out = ctx.C_out
         N_out = ctx.N_out
-        
+
         weights = weights.contiguous()
         grad_output = grad_output.contiguous()
-        
-        # d_features
-        grad_input = torch.zeros_like(features).contiguous()
-        grid_feat = lambda META: (
-            triton.cdiv(N_out, META['BLOCK_SIZE_N']),
-            triton.cdiv(C_in, META['BLOCK_SIZE_C_IN'])
-        )
-        precomputed_bwd_feat_kernel[grid_feat](
-            d_out_ptr=grad_output,
-            weights_ptr=weights,
-            d_features_ptr=grad_input,
-            neighbor_indices_ptr=neighbor_indices,
-            N_out=N_out,
-            C_in=C_in,
-            C_out=C_out,
-            K_VOL=K,
-        )
-        
-        # d_weights
-        grad_weights = torch.zeros_like(weights).contiguous()
-        grid_weight = lambda META: (
-            triton.cdiv(N_out, META['BLOCK_SIZE_N']),
-            K,
-            triton.cdiv(C_in, META['BLOCK_SIZE_C_IN']) * triton.cdiv(C_out, META['BLOCK_SIZE_C_OUT'])
-        )
-        precomputed_bwd_weight_kernel[grid_weight](
-            features_ptr=features,
-            d_out_ptr=grad_output,
-            d_weights_ptr=grad_weights,
-            neighbor_indices_ptr=neighbor_indices,
-            N_out=N_out,
-            C_in=C_in,
-            C_out=C_out,
-            K_VOL=K,
-        )
-        
+
+        # Accumulate gradients in fp32: atomic_add in fp16/bf16 across many
+        # contributions loses precision badly (especially for d_weights).
+        acc_dtype = torch.float32 if features.dtype in (torch.float16, torch.bfloat16) else features.dtype
+
+        grad_input = None
+        grad_weights = None
+
+        if ctx.needs_input_grad[0]:
+            grad_input = torch.zeros(features.shape, dtype=acc_dtype, device=features.device)
+            grid_feat = lambda META: (
+                triton.cdiv(N_out, META['BLOCK_SIZE_N']),
+                triton.cdiv(C_in, META['BLOCK_SIZE_C_IN'])
+            )
+            precomputed_bwd_feat_kernel[grid_feat](
+                d_out_ptr=grad_output,
+                weights_ptr=weights,
+                d_features_ptr=grad_input,
+                neighbor_indices_ptr=neighbor_indices,
+                N_out=N_out,
+                C_in=C_in,
+                C_out=C_out,
+                K_VOL=K,
+            ALLOW_TF32=allow_tf32(),
+            )
+            grad_input = grad_input.to(features.dtype)
+
+        if ctx.needs_input_grad[1]:
+            grad_weights = torch.zeros(weights.shape, dtype=acc_dtype, device=weights.device)
+            grid_weight = lambda META: (
+                triton.cdiv(N_out, META['BLOCK_SIZE_N']),
+                K,
+                triton.cdiv(C_in, META['BLOCK_SIZE_C_IN']) * triton.cdiv(C_out, META['BLOCK_SIZE_C_OUT'])
+            )
+            precomputed_bwd_weight_kernel[grid_weight](
+                features_ptr=features,
+                d_out_ptr=grad_output,
+                d_weights_ptr=grad_weights,
+                neighbor_indices_ptr=neighbor_indices,
+                N_out=N_out,
+                C_in=C_in,
+                C_out=C_out,
+                K_VOL=K,
+            ALLOW_TF32=allow_tf32(),
+            )
+            grad_weights = grad_weights.to(weights.dtype)
+
         return grad_input, grad_weights, None

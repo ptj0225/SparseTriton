@@ -1,11 +1,15 @@
+from typing import Optional, Tuple, Union
+
 import torch
 import triton
 import triton.language as tl
-from sparsetriton.utils.hash import hash_coords_kernel, hash_coords_kernel2, get_probe_offsets_impl
-from sparsetriton.utils import mask_spatial_range
-from typing import *
 
-__all__ = ["get_neighbor_map", "build_out_coords", "build_transposed_out_coords"]
+from sparsetriton.utils import make_ntuple, mask_spatial_range
+from sparsetriton.utils.hash import flatten_coord, unflatten_coord
+
+__all__ = ["build_out_coords"]
+
+IntOrTuple = Union[int, Tuple[int, int, int]]
 
 
 @triton.autotune(
@@ -40,7 +44,7 @@ def expand_coords_kernel(
 
     x_in = tl.load(in_ptr + n_idx * stride_in_n + 1 * stride_in_c, mask=mask)
     x_off = tl.load(offsets_ptr + k_idx * stride_off_k, mask=mask)
-    
+
     y_in = tl.load(in_ptr + n_idx * stride_in_n + 2 * stride_in_c, mask=mask)
     y_off = tl.load(offsets_ptr + k_idx * stride_off_k + stride_off_c, mask=mask)
 
@@ -52,49 +56,6 @@ def expand_coords_kernel(
     tl.store(out_row_ptr + stride_out_c, x_in + x_off, mask=mask)
     tl.store(out_row_ptr + 2 * stride_out_c, y_in + y_off, mask=mask)
     tl.store(out_row_ptr + 3 * stride_out_c, z_in + z_off, mask=mask)
-
-@triton.jit
-def filter_unique_kernel(
-    coords_ptr,
-    hash_keys_ptr,
-    mask_ptr,
-    table_size,
-    N,
-    BLOCK_SIZE: tl.constexpr
-):
-    """
-    Use global hash table to mask only 'first discovered' coordinates.
-    """
-    pid = tl.program_id(0)
-    idx = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    mask = idx < N
-
-    b = tl.load(coords_ptr + idx * 4 + 0, mask=mask)
-    x = tl.load(coords_ptr + idx * 4 + 1, mask=mask)
-    y = tl.load(coords_ptr + idx * 4 + 2, mask=mask)
-    z = tl.load(coords_ptr + idx * 4 + 3, mask=mask)
-
-    # Compress coordinates to 64-bit key
-    h = hash_coords_kernel(b, x, y, z)
-    k = hash_coords_kernel2(b, x, y, z)
-
-    is_unique = tl.zeros((BLOCK_SIZE,), dtype=tl.int1)
-    active = mask
-    step = 0
-    while (tl.max(active.to(tl.int32), axis=0) > 0) & (step < 1024):
-        curr_h = get_probe_offsets_impl(
-            h, step, table_size
-        )
-        cmp_val = tl.where(active, tl.cast(-1, tl.int32), tl.cast(-2, tl.int32))
-        old = tl.atomic_cas(hash_keys_ptr + curr_h, cmp_val, k)
-        
-        is_unique = is_unique | (active & (old == -1))
-        
-        done = (old == -1) | (old == k)
-        active = active & (~done)
-        step += 1
-            
-    tl.store(mask_ptr + idx, is_unique, mask=mask)
 
 
 # ============================================================================
@@ -160,19 +121,18 @@ def compute_target_offsets_transposed(
     padding: torch.Tensor,
     dilation: torch.Tensor,
     kernel_size: torch.Tensor,
-    stride: torch.Tensor = None
 ) -> torch.Tensor:
     """Compute target offsets for transposed sparse convolution.
 
     For transposed conv, we directly add kernel offsets to input coordinates
-    to generate output positions.
+    to generate output positions. Stride scaling is applied to the input
+    coordinates during expansion, not here.
 
     Args:
         base_offsets: Pure kernel offsets
         padding: Padding amounts
         dilation: Dilation rates
         kernel_size: Kernel sizes
-        stride: Stride values (unused - scaling is done in coord expansion)
 
     Returns:
         Transformed offsets for transposed conv
@@ -180,111 +140,94 @@ def compute_target_offsets_transposed(
     return base_offsets - padding + (kernel_size - 1) * dilation // 2
 
 
-def filter_stride_offsets(
-    offsets: torch.Tensor,
-    stride: int,
-    spatial_shape: torch.Tensor
-) -> torch.Tensor:
-    """Filter offsets to only those that generate valid output positions for given stride.
-
-    For normal conv with stride > 1, this pre-filters before coordinate expansion
-    to reduce memory allocation.
-
-    Args:
-        offsets: Candidate offsets
-        stride: Stride value (must be > 1 to have effect)
-        spatial_shape: Spatial shape of output
-
-    Returns:
-        Filtered offsets where K' <= K
-    """
-    if stride <= 1:
-        return offsets
-    
-    # Conservative filter: keep most offsets to ensure correctness
-    # In practice, this helps reduce search space for large strides
-    return offsets
-
-
 # ============================================================================
 # Output coordinate building functions
 # ============================================================================
 
+def _unique_sorted_coords(
+    candidate_keys: torch.Tensor,
+    coords_dtype: torch.dtype,
+) -> torch.Tensor:
+    """Deduplicate packed coordinate keys and return sorted coordinates.
+
+    Sorting by the packed (batch, x, y, z) key makes the output coordinate
+    order deterministic across runs and improves gather locality in the
+    GEMM kernels.
+    """
+    unique_keys = torch.unique(candidate_keys)
+    return unflatten_coord(unique_keys).to(coords_dtype)
+
+
 def _build_out_coords_normal(
     in_coords: torch.Tensor,
     spatial_shape: Tuple[int, int, int],
-    kernel_size: int,
-    stride: int,
-    dilation: int,
-    padding: int,
+    kernel_size: Tuple[int, int, int],
+    stride: Tuple[int, int, int],
+    dilation: Tuple[int, int, int],
+    padding: Tuple[int, int, int],
     submanifold: bool,
-    chunk_size: int = None
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    chunk_size: Optional[int] = None
+) -> Tuple[torch.Tensor, Tuple[int, int, int], torch.Tensor]:
     """Build output coordinates for normal sparse convolution.
 
     Args:
         in_coords: Input coordinates
         spatial_shape: Input spatial shape
-        kernel_size: Kernel size (assumed cubic)
-        stride: Convolution stride
-        dilation: Convolution dilation
-        padding: Convolution padding
+        kernel_size: Per-axis kernel size
+        stride: Per-axis convolution stride
+        dilation: Per-axis convolution dilation
+        padding: Per-axis convolution padding
         submanifold: Whether to preserve input sparsity pattern
         chunk_size: Processing chunk size
 
     Returns:
-        Tuple of (out_coords, new_spatial_shape, kernel_offsets)
+        Tuple of (out_coords, new_spatial_shape, kernel_offsets).
+        out_coords are unique and sorted by (batch, x, y, z).
     """
     device = in_coords.device
     N = in_coords.shape[0]
-    
-    ks = torch.tensor([kernel_size] * 3, device=device)
-    dil = torch.tensor([dilation] * 3, device=device)
-    pad = torch.tensor([padding] * 3, device=device)
-    st = torch.tensor([stride] * 3, device=device)
-    
+
+    ks = torch.tensor(kernel_size, device=device)
+    dil = torch.tensor(dilation, device=device)
+    pad = torch.tensor(padding, device=device)
+
     # Generate base kernel offsets (dilation only)
     base_offsets = generate_base_offsets(ks, dil, device)
-    
+
     # Compute target offsets for normal conv
     target_offsets = compute_target_offsets_normal(base_offsets, pad, dil, ks)
     kernel_offsets = target_offsets.to(in_coords.dtype)
-    
-    # Compute output spatial shape
-    new_spatial_shape = torch.tensor(
-        [(s - (k - 1) * d + 2*p - 1) // st + 1
-         for s, k, d, p, st in zip(spatial_shape, ks, dil, pad, st)],
-        device=device
+
+    # Compute output spatial shape on the host (plain ints, no GPU sync)
+    new_spatial_shape = tuple(
+        (int(s) - (k - 1) * d + 2 * p - 1) // st + 1
+        for s, k, st, d, p in zip(spatial_shape, kernel_size, stride, dilation, padding)
     )
-    
+
     # Submanifold: return input coords as output
-    if submanifold and stride == 1 and ((kernel_size - 1) * dilation) // 2 == padding:
-        return in_coords, spatial_shape, kernel_offsets
-    
-    # Pre-filter offsets for coordinate expansion (stride > 1)
+    if (
+        submanifold
+        and all(st == 1 for st in stride)
+        and all(((k - 1) * d) // 2 == p for k, d, p in zip(kernel_size, dilation, padding))
+    ):
+        return in_coords, tuple(int(s) for s in spatial_shape), kernel_offsets
+
     expand_offsets = target_offsets
-    if stride > 1:
-        expand_offsets = filter_stride_offsets(target_offsets, stride, new_spatial_shape)
-    
     K_N = expand_offsets.shape[0]
     if chunk_size is None:
         chunk_size = K_N
-    
-    hash_table_size = N * K_N * 2
-    global_hash_keys = torch.full((hash_table_size,), -1, dtype=torch.int32, device=device)
-    src_coords = in_coords
-    
-    out_coords_list = []
+
+    candidate_keys = []
     for i in range(0, len(expand_offsets), chunk_size):
         curr_offsets = expand_offsets[i:i + chunk_size]
         curr_K = curr_offsets.shape[0]
-        
+
         # Expand coordinates
         chunk_out = torch.empty((N * curr_K, 4), dtype=in_coords.dtype, device=device)
         grid = lambda meta: (triton.cdiv(N * curr_K, meta['BLOCK_SIZE']), )
-        
+
         expand_coords_kernel[grid](
-            src_coords,
+            in_coords,
             curr_offsets, chunk_out,
             N, curr_K,
             triton.next_power_of_2(N),
@@ -292,13 +235,14 @@ def _build_out_coords_normal(
             curr_offsets.stride(0), curr_offsets.stride(1),
             chunk_out.stride(0), chunk_out.stride(1)
         )
-        
+
         # Apply stride filtering
-        if stride > 1:
-            mask_st = torch.all(chunk_out[:, 1:] % stride == 0, dim=1)
+        if any(st > 1 for st in stride):
+            stride_t = torch.tensor(stride, device=device, dtype=chunk_out.dtype)
+            mask_st = torch.all(chunk_out[:, 1:] % stride_t == 0, dim=1)
             chunk_out = chunk_out[mask_st]
-            chunk_out[:, 1:] //= stride
-        
+            chunk_out[:, 1:] //= stride_t
+
         # Spatial range filtering
         mask_range = mask_spatial_range(
             chunk_out,
@@ -307,60 +251,49 @@ def _build_out_coords_normal(
             (0, new_spatial_shape[2] - 1)
         )
         chunk_out = chunk_out[mask_range]
-        
-        # Filter unique coordinates
+
         if chunk_out.shape[0] > 0:
-            num_chunk = chunk_out.shape[0]
-            is_unique_mask = torch.empty((num_chunk,), dtype=torch.bool, device=device)
-            grid_filter = lambda meta: (triton.cdiv(num_chunk, meta['BLOCK_SIZE']), )
-            filter_unique_kernel[grid_filter](
-                chunk_out, global_hash_keys, is_unique_mask,
-                hash_table_size, num_chunk,
-                BLOCK_SIZE=1024
-            )
-            
-            new_unique = chunk_out[is_unique_mask]
-            if new_unique.shape[0] > 0:
-                out_coords_list.append(new_unique)
-    
-    if not out_coords_list:
+            candidate_keys.append(flatten_coord(chunk_out))
+
+    if not candidate_keys:
         return torch.empty((0, 4), dtype=in_coords.dtype, device=device), new_spatial_shape, kernel_offsets
-    
-    final_coords = torch.cat(out_coords_list, dim=0)
+
+    final_coords = _unique_sorted_coords(torch.cat(candidate_keys), in_coords.dtype)
     return final_coords, new_spatial_shape, kernel_offsets
 
 
 def _build_out_coords_transposed(
     in_coords: torch.Tensor,
     spatial_shape: Tuple[int, int, int],
-    kernel_size: int,
-    stride: int,
-    dilation: int,
-    padding: int,
+    kernel_size: Tuple[int, int, int],
+    stride: Tuple[int, int, int],
+    dilation: Tuple[int, int, int],
+    padding: Tuple[int, int, int],
     submanifold: bool,
-    chunk_size: int = None
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    chunk_size: Optional[int] = None
+) -> Tuple[torch.Tensor, Tuple[int, int, int], torch.Tensor]:
     """Build output coordinates for transposed sparse convolution.
 
     Args:
         in_coords: Input coordinates
         spatial_shape: Input spatial shape
-        kernel_size: Kernel size (assumed cubic)
-        stride: Upsampling stride
-        dilation: Convolution dilation
-        padding: Convolution padding
+        kernel_size: Per-axis kernel size
+        stride: Per-axis upsampling stride
+        dilation: Per-axis convolution dilation
+        padding: Per-axis convolution padding
         submanifold: Whether to preserve input sparsity pattern
         chunk_size: Processing chunk size
 
     Returns:
-        Tuple of (out_coords, new_spatial_shape, kernel_offsets)
+        Tuple of (out_coords, new_spatial_shape, kernel_offsets).
+        out_coords are unique and sorted by (batch, x, y, z).
     """
     device = in_coords.device
     N = in_coords.shape[0]
-    
-    ks = torch.tensor([kernel_size] * 3, device=device)
-    dil = torch.tensor([dilation] * 3, device=device)
-    pad = torch.tensor([padding] * 3, device=device)
+
+    ks = torch.tensor(kernel_size, device=device)
+    dil = torch.tensor(dilation, device=device)
+    pad = torch.tensor(padding, device=device)
 
     # Generate base kernel offsets (dilation only)
     base_offsets = generate_base_offsets(ks, dil, device)
@@ -369,42 +302,38 @@ def _build_out_coords_transposed(
     target_offsets = compute_target_offsets_transposed(base_offsets, pad, dil, ks)
     kernel_offsets = target_offsets.to(in_coords.dtype)
 
-    # Compute output spatial shape
-    new_spatial_shape = torch.tensor(
-        [(s - 1) * stride + (k - 1) * d - 2 * p + 1
-         for s, k, d, p in zip(spatial_shape, ks, dil, pad)],
-        device=device
+    # Compute output spatial shape on the host (plain ints, no GPU sync)
+    new_spatial_shape = tuple(
+        (int(s) - 1) * st + (k - 1) * d - 2 * p + 1
+        for s, k, st, d, p in zip(spatial_shape, kernel_size, stride, dilation, padding)
     )
-    
+
     # Submanifold: return input coords as output
-    if submanifold and stride == 1 and ((kernel_size - 1) * dilation) // 2 == padding:
-        return in_coords, spatial_shape, kernel_offsets
+    if (
+        submanifold
+        and all(st == 1 for st in stride)
+        and all(((k - 1) * d) // 2 == p for k, d, p in zip(kernel_size, dilation, padding))
+    ):
+        return in_coords, tuple(int(s) for s in spatial_shape), kernel_offsets
 
-    # Use original input coordinates (no scaling)
-    src_coords = in_coords
-
-    # For transposed conv, use original kernel offsets (don't scale by stride)
-    # Stride is only applied to input positions (src_coords * stride below)
     expand_offsets = target_offsets
-
     K_N = expand_offsets.shape[0]
     if chunk_size is None:
         chunk_size = K_N
 
-    hash_table_size = N * K_N * 2
-    global_hash_keys = torch.full((hash_table_size,), -1, dtype=torch.int32, device=device)
-
-    out_coords_list = []
+    candidate_keys = []
     for i in range(0, len(expand_offsets), chunk_size):
         curr_offsets = expand_offsets[i:i + chunk_size]
         curr_K = curr_offsets.shape[0]
 
-        # Expand coordinates
+        # Expand coordinates (stride is applied to input positions; the
+        # batch column keeps scale 1)
+        stride_scale = torch.tensor((1, *stride), device=device, dtype=in_coords.dtype)
         chunk_out = torch.empty((N * curr_K, 4), dtype=in_coords.dtype, device=device)
         grid = lambda meta: (triton.cdiv(N * curr_K, meta['BLOCK_SIZE']), )
 
         expand_coords_kernel[grid](
-            src_coords * stride,
+            in_coords * stride_scale,
             curr_offsets, chunk_out,
             N, curr_K,
             triton.next_power_of_2(N),
@@ -412,7 +341,7 @@ def _build_out_coords_transposed(
             curr_offsets.stride(0), curr_offsets.stride(1),
             chunk_out.stride(0), chunk_out.stride(1)
         )
-        
+
         # Spatial range filtering
         mask_range = mask_spatial_range(
             chunk_out,
@@ -421,58 +350,50 @@ def _build_out_coords_transposed(
             (0, new_spatial_shape[2] - 1)
         )
         chunk_out = chunk_out[mask_range]
-        
-        # Filter unique coordinates
+
         if chunk_out.shape[0] > 0:
-            num_chunk = chunk_out.shape[0]
-            is_unique_mask = torch.empty((num_chunk,), dtype=torch.bool, device=device)
-            grid_filter = lambda meta: (triton.cdiv(num_chunk, meta['BLOCK_SIZE']), )
-            filter_unique_kernel[grid_filter](
-                chunk_out, global_hash_keys, is_unique_mask,
-                hash_table_size, num_chunk,
-                BLOCK_SIZE=1024
-            )
-            
-            new_unique = chunk_out[is_unique_mask]
-            if new_unique.shape[0] > 0:
-                out_coords_list.append(new_unique)
-    
-    if not out_coords_list:
+            candidate_keys.append(flatten_coord(chunk_out))
+
+    if not candidate_keys:
         return torch.empty((0, 4), dtype=in_coords.dtype, device=device), new_spatial_shape, kernel_offsets
-    
-    final_coords = torch.cat(out_coords_list, dim=0)
+
+    final_coords = _unique_sorted_coords(torch.cat(candidate_keys), in_coords.dtype)
     return final_coords, new_spatial_shape, kernel_offsets
 
 
 def build_out_coords(
     in_coords: torch.Tensor,
     spatial_shape: Tuple[int, int, int],
-    kernel_size: int,
-    stride: int = 1,
-    dilation: int = 1,
-    padding: int = 1,
+    kernel_size: IntOrTuple,
+    stride: IntOrTuple = 1,
+    dilation: IntOrTuple = 1,
+    padding: IntOrTuple = 1,
     transposed: bool = False,
     submanifold: bool = True,
-    chunk_size: int = None
-) -> torch.Tensor:
+    chunk_size: Optional[int] = None
+) -> Tuple[torch.Tensor, Tuple[int, int, int], torch.Tensor]:
     """Build output coordinates for sparse convolution.
 
     This function dispatches to the appropriate implementation based on
-    whether it's a normal or transposed convolution.
+    whether it's a normal or transposed convolution. Except for the
+    submanifold fast path (which returns the input coordinates as-is),
+    output coordinates are unique and sorted by (batch, x, y, z), so the
+    result is deterministic across runs.
 
     Args:
         in_coords: Input coordinates tensor
         spatial_shape: Input spatial shape
-        kernel_size: Size of convolution kernel (assumed cubic)
-        stride: Convolution stride
-        dilation: Convolution dilation
-        padding: Convolution padding
+        kernel_size: Size of convolution kernel (int or per-axis tuple)
+        stride: Convolution stride (int or per-axis tuple)
+        dilation: Convolution dilation (int or per-axis tuple)
+        padding: Convolution padding (int or per-axis tuple)
         transposed: Whether to use transposed convolution
         submanifold: Whether to preserve input sparsity pattern
         chunk_size: Processing chunk size
 
     Returns:
-        Tuple of (out_coords, new_spatial_shape, kernel_offsets)
+        Tuple of (out_coords, new_spatial_shape, kernel_offsets), where
+        new_spatial_shape is a tuple of Python ints.
 
     Example:
         >>> in_coords = torch.tensor([[0, 1, 1, 1]], dtype=torch.int16)
@@ -483,6 +404,11 @@ def build_out_coords(
         >>> out_coords.shape[1]
         4
     """
+    kernel_size = make_ntuple(kernel_size, 3)
+    stride = make_ntuple(stride, 3)
+    dilation = make_ntuple(dilation, 3)
+    padding = make_ntuple(padding, 3)
+
     if transposed:
         return _build_out_coords_transposed(
             in_coords, spatial_shape, kernel_size, stride, dilation, padding,
@@ -493,64 +419,3 @@ def build_out_coords(
             in_coords, spatial_shape, kernel_size, stride, dilation, padding,
             submanifold, chunk_size
         )
-
-
-# Legacy functions for backward compatibility
-def build_out_in_map(
-    in_coords: torch.Tensor,
-    out_coords: torch.Tensor,
-    kernel_size: int,
-    dilation: int = 1,
-    padding: int = 0,
-    spatial_shape: Tuple[int, int, int] = None,
-) -> torch.Tensor:
-    """Build input-output coordinate mapping for sparse convolution.
-
-    Args:
-        in_coords: Input coordinates tensor
-        out_coords: Output coordinates tensor
-        kernel_size: Size of convolution kernel (assumed cubic)
-        dilation: Dilation rate for the convolution
-        padding: Padding size for the convolution
-        spatial_shape: Spatial shape of the input tensor
-    """
-    # TODO: Implement if needed
-    raise NotImplementedError("build_out_in_map not yet implemented")
-
-
-def test_build_out_coords():
-    """Test build_out_coords function with large random coordinates."""
-    # Configuration: large 3D space with random points
-    spatial_shape = (1000, 1000, 10000)
-    # Format: (Batch, X, Y, Z)
-    in_coords = torch.randint(0, 5000, (5_000_000, 4), dtype=torch.int16, device="cuda")
-    print(f"Allocated: {in_coords.element_size() * in_coords.nelement() / 1024**3:.2f} GB")
-    in_coords[:, 0] = 0
-    
-    kernel_size = 3
-    stride = 1
-    dilation = 1
-    padding = 1
-
-    print(f"--- Test Configuration ---" )
-    print(f"Input Shape: {spatial_shape}, Kernel: {kernel_size}, Stride: {stride}, Padding: {padding}")
-    
-    from tqdm import tqdm
-    with torch.no_grad():
-        for _ in tqdm(range(10)):
-            out_coords, out_in_map, new_spatial_shape = build_out_coords(
-                in_coords=in_coords,
-                spatial_shape=spatial_shape,
-                kernel_size=kernel_size,
-                stride=stride,
-                dilation=dilation,
-                padding=padding
-            )
-    
-    print(f"Number of Active Sites: {len(out_coords)}")
-    print(f"Output Coords Sample:\n{out_coords[:10]}")
-    print(f"\nExpected Output Spatial Shape: ({new_spatial_shape})")
-
-        
-if __name__ == "__main__":
-    test_build_out_coords()

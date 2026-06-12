@@ -38,8 +38,11 @@ build-backend = "poetry.core.masonry.api"
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 python_files = ["test_*.py"]
-addopts = "-v --tb=short"
+addopts = "-v --tb=short -m \"not slow\""
 doctest_optionflags = "NORMALIZE_WHITESPACE ELLIPSIS"
+markers = [
+    "slow: large-scale regression tests (GPU, minutes). Run with: pytest -m slow",
+]
 
 [tool.mypy]
 python_version = "3.9"
@@ -53,4 +56,9 @@ target-version = "py39"
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "N", "W"]
-ignore = ["E501"]
+# E501: long lines (kernel signatures); E731: Triton grid lambdas are idiomatic;
+# N802/N803/N806/N812: GPU kernel naming (N, C_in, BLOCK_SIZE, F) is intentional.
+ignore = ["E501", "E731", "N802", "N803", "N806", "N812"]
+
+[tool.ruff.lint.per-file-ignores]
+"**/__init__.py" = ["F401", "F403"]

@@ -1,6 +1,7 @@
 import pytest
 import torch
-from sparsetriton.utils.hash import HashTable, flatten_coord, unflatten_coord, hash_coords
+
+from sparsetriton.utils.hash import HashTable, flatten_coord, hash_coords, unflatten_coord
 
 
 class TestFlattenCoord:
@@ -67,10 +68,14 @@ class TestHashTable:
         assert torch.all(table.table_values == -1)
 
     def test_init_existing_tables(self):
-        keys = torch.full((100,), -1, dtype=torch.int32)
+        keys = torch.full((100,), -1, dtype=torch.int64)
         values = torch.full((100,), -1, dtype=torch.int32)
         table = HashTable(table_keys=keys, table_values=values)
         assert table.capacity == 100
+
+    def test_keys_are_int64(self):
+        table = HashTable(capacity=100, device="cpu")
+        assert table.table_keys.dtype == torch.int64
 
     def test_init_mismatched_shapes(self):
         with pytest.raises(AssertionError, match="must have the same shape"):
@@ -125,5 +130,39 @@ class TestHashTable:
     def test_insert_insufficient_capacity(self):
         table = HashTable(capacity=10, device="cpu")
         coords = torch.randint(0, 10, (20, 4), dtype=torch.int32)
-        with pytest.raises(AssertionError, match="capacity should be at least"):
+        with pytest.raises(AssertionError, match="capacity must be at least"):
             table.insert(coords)
+
+    def test_insert_probe_exhaustion_raises(self):
+        device = _cuda()
+        # Load factor 1.0 with a tiny probe budget: insertion cannot place
+        # every key, and that must surface as an error, not silent loss.
+        from sparsetriton.config import get_h_table_max_p, set_h_table_max_p
+
+        n = 4096
+        flat = torch.randperm(64 * 64 * 64, generator=torch.Generator().manual_seed(0))[:n]
+        coords = torch.stack([
+            torch.zeros(n, dtype=torch.int64),
+            flat % 64,
+            (flat // 64) % 64,
+            flat // 4096,
+        ], dim=1).to(torch.int32).to(device)
+        old = get_h_table_max_p()
+        set_h_table_max_p(1)
+        try:
+            table = HashTable(capacity=n, device=device)
+            with pytest.raises(RuntimeError, match="probe"):
+                table.insert(coords)
+        finally:
+            set_h_table_max_p(old)
+
+    def test_no_collision_dense_grid(self):
+        device = _cuda()
+        # Dense 32^3 grid: exact 64-bit keys must map every coordinate back
+        # to its own index with no aliasing.
+        r = torch.arange(32, dtype=torch.int32, device=device)
+        coords = torch.cartesian_prod(torch.zeros(1, dtype=torch.int32, device=device), r, r, r)
+        table = HashTable(int(coords.shape[0] * 1.5), device=device)
+        table.insert(coords)
+        idx = table.query(coords)
+        assert torch.equal(idx.long(), torch.arange(coords.shape[0], device=device))

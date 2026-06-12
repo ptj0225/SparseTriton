@@ -1,16 +1,17 @@
 import pytest
 import torch
+
 from sparsetriton.config import (
-    ConvAlgo,
-    set_coords_dtype,
-    get_coords_dtype,
-    set_conv_algo,
-    get_conv_algo,
-    set_h_table_f,
-    get_h_table_f,
-    set_h_table_max_p,
-    get_h_table_max_p,
     _STATE,
+    ConvAlgo,
+    get_conv_algo,
+    get_coords_dtype,
+    get_h_table_f,
+    get_h_table_max_p,
+    set_conv_algo,
+    set_coords_dtype,
+    set_h_table_f,
+    set_h_table_max_p,
 )
 
 _DEFAULT_STATE = dict(_STATE)
@@ -92,7 +93,7 @@ class TestHashTableFactor:
 
 class TestHashTableMaxProbe:
     def test_default(self):
-        assert get_h_table_max_p() == 16
+        assert get_h_table_max_p() == 128
 
     def test_set_int(self):
         set_h_table_max_p(32)

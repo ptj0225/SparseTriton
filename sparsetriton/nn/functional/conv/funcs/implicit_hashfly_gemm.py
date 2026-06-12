@@ -1,7 +1,9 @@
+import torch
 import triton
 import triton.language as tl
-import torch
-from sparsetriton.utils.hash import query_hash_table_impl, hash_coords_kernel, hash_coords_kernel2
+
+from sparsetriton.utils.hash import flatten_coords_kernel, hash_coords_kernel, query_hash_table_impl
+from sparsetriton.utils.utils import allow_tf32
 
 _ROCM_MODE = torch.version.hip is not None
 
@@ -72,10 +74,11 @@ def implicit_gemm_hash_on_fly_fwd_kernel(
     hash_table_keys_ptr, hash_table_vals_ptr,
     table_size,
     N, C_in, C_out,
-    lookup_stride,
+    lookup_stride_x, lookup_stride_y, lookup_stride_z,
     spatial_shape_x, spatial_shape_y, spatial_shape_z,
     BLOCK_SIZE_N: tl.constexpr, BLOCK_SIZE_C_OUT: tl.constexpr,
     BLOCK_SIZE_C_IN: tl.constexpr, K_VOL: tl.constexpr,
+    ALLOW_TF32: tl.constexpr = True,
     max_probe_step: tl.constexpr = 128
 ):
     """
@@ -95,7 +98,7 @@ def implicit_gemm_hash_on_fly_fwd_kernel(
 
     off_n = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)  # (BLOCK_SIZE_N,)
     off_cout = pid_cout * BLOCK_SIZE_C_OUT + tl.arange(0, BLOCK_SIZE_C_OUT)  # (BLOCK_SIZE_C_OUT,)
-    
+
     mask_n = off_n < N  # (BLOCK_SIZE_N,)
     mask_cout = off_cout < C_out  # (BLOCK_SIZE_C_OUT,)
     b = tl.load(coords_ptr + off_n * 4, mask=mask_n)  # (BLOCK_SIZE_N,)
@@ -108,11 +111,11 @@ def implicit_gemm_hash_on_fly_fwd_kernel(
         dx = tl.load(k_offsets_ptr + k * 3 )
         dy = tl.load(k_offsets_ptr + k * 3 + 1)
         dz = tl.load(k_offsets_ptr + k * 3 + 2)
-        curr_x = x * lookup_stride - dx  # (BLOCK_SIZE_N,)
-        curr_y = y * lookup_stride - dy  # (BLOCK_SIZE_N,)
-        curr_z = z * lookup_stride - dz  # (BLOCK_SIZE_N,)
+        curr_x = x * lookup_stride_x - dx  # (BLOCK_SIZE_N,)
+        curr_y = y * lookup_stride_y - dy  # (BLOCK_SIZE_N,)
+        curr_z = z * lookup_stride_z - dz  # (BLOCK_SIZE_N,)
         hashes = hash_coords_kernel(b, curr_x, curr_y, curr_z)  # (BLOCK_SIZE_N,)
-        keys = hash_coords_kernel2(b, curr_x, curr_y, curr_z)  # (BLOCK_SIZE_N,)
+        keys = flatten_coords_kernel(b, curr_x, curr_y, curr_z)  # (BLOCK_SIZE_N,)
         in_indices = query_hash_table_impl(
             hashes,
             keys,
@@ -123,7 +126,7 @@ def implicit_gemm_hash_on_fly_fwd_kernel(
             N,
             BLOCK_SIZE_N
         )  # (BLOCK_SIZE_N,)
-        
+
         valid_mask = (in_indices >= 0) & mask_n & (curr_x >= 0) & (curr_y >= 0) & (curr_z >= 0) & (curr_x < spatial_shape_x) & (curr_y < spatial_shape_y) & (curr_z < spatial_shape_z)
 
         for c_in_off in range(0, C_in, BLOCK_SIZE_C_IN):
@@ -142,7 +145,7 @@ def implicit_gemm_hash_on_fly_fwd_kernel(
                 other=0.0
             )  # (BLOCK_SIZE_C_IN, BLOCK_SIZE_C_OUT)
 
-            acc = tl.dot(f_tile, w_tile, acc=acc)
+            acc = tl.dot(f_tile, w_tile, acc=acc, input_precision="tf32" if ALLOW_TF32 else "ieee")
 
     out_off = off_n[:, None] * C_out + off_cout[None, :]  # (BLOCK_SIZE_N, BLOCK_SIZE_C_OUT)
     tl.store(out_ptr + out_off, acc.to(out_ptr.dtype.element_ty), mask=mask_n[:, None] & mask_cout[None, :])
@@ -161,10 +164,11 @@ def implicit_gemm_bwd_feat_kernel(
     hash_table_keys_ptr, hash_table_vals_ptr,
     table_size,
     N, C_in, C_out,
-    lookup_stride,
+    lookup_stride_x, lookup_stride_y, lookup_stride_z,
     spatial_shape_x, spatial_shape_y, spatial_shape_z,
     BLOCK_SIZE_N: tl.constexpr, BLOCK_SIZE_C_IN: tl.constexpr,
     BLOCK_SIZE_C_OUT: tl.constexpr, K_VOL: tl.constexpr,
+    ALLOW_TF32: tl.constexpr,
 ):
     """
     Sparse Convolution Backward Data Kernel (d_Input)
@@ -198,44 +202,44 @@ def implicit_gemm_bwd_feat_kernel(
         dx = tl.load(k_offsets_ptr + k * 3)
         dy = tl.load(k_offsets_ptr + k * 3 + 1)
         dz = tl.load(k_offsets_ptr + k * 3 + 2)
-        
-        curr_x = x * lookup_stride - dx  # (BLOCK_SIZE_N,)
-        curr_y = y * lookup_stride - dy  # (BLOCK_SIZE_N,)
-        curr_z = z * lookup_stride - dz  # (BLOCK_SIZE_N,)
-        
+
+        curr_x = x * lookup_stride_x - dx  # (BLOCK_SIZE_N,)
+        curr_y = y * lookup_stride_y - dy  # (BLOCK_SIZE_N,)
+        curr_z = z * lookup_stride_z - dz  # (BLOCK_SIZE_N,)
+
         hashes = hash_coords_kernel(b, curr_x, curr_y, curr_z)  # (BLOCK_SIZE_N,)
-        keys = hash_coords_kernel2(b, curr_x, curr_y, curr_z)  # (BLOCK_SIZE_N,)
+        keys = flatten_coords_kernel(b, curr_x, curr_y, curr_z)  # (BLOCK_SIZE_N,)
         in_indices = query_hash_table_impl(
             hashes, keys, hash_table_keys_ptr, hash_table_vals_ptr,
             table_size, off_n, N, BLOCK_SIZE_N
         )  # (BLOCK_SIZE_N,)
-        
+
         valid_mask = (in_indices >= 0) & mask_n & (curr_x >= 0) & (curr_y >= 0) & (curr_z >= 0) & (curr_x < spatial_shape_x) & (curr_y < spatial_shape_y) & (curr_z < spatial_shape_z)
-        
+
         acc = tl.zeros((BLOCK_SIZE_N, BLOCK_SIZE_C_IN), dtype=tl.float32)  # (BLOCK_SIZE_N, BLOCK_SIZE_C_IN)
-        
+
         for c_out_off in range(0, C_out, BLOCK_SIZE_C_OUT):
             off_cout = c_out_off + tl.arange(0, BLOCK_SIZE_C_OUT)  # (BLOCK_SIZE_C_OUT,)
             mask_cout = off_cout < C_out  # (BLOCK_SIZE_C_OUT,)
-            
+
             do_tile = tl.load(
                 d_out_ptr + off_n[:, None] * C_out + off_cout[None, :],
                 mask=mask_n[:, None] & mask_cout[None, :],
                 other=0.0
             )  # (BLOCK_SIZE_N, BLOCK_SIZE_C_OUT)
-            
+
             w_tile = tl.load(
                 weights_ptr + (k * C_in * C_out) + (off_cin[:, None] * C_out + off_cout[None, :]),
                 mask=mask_cin[:, None] & mask_cout[None, :],
                 other=0.0
-            )  
-            acc = tl.dot(do_tile, tl.trans(w_tile), acc=acc)
-            
+            )
+            acc = tl.dot(do_tile, tl.trans(w_tile), acc=acc, input_precision="tf32" if ALLOW_TF32 else "ieee")
+
         # Keep pointer math in-bounds for masked-out lanes on ROCm.
         in_indices_safe = tl.where(in_indices >= 0, in_indices, 0)
         target_ptrs = d_features_ptr + in_indices_safe[:, None] * C_in + off_cin[None, :]  # (BLOCK_SIZE_N, BLOCK_SIZE_C_IN)
-        tl.atomic_add(target_ptrs, acc.to(d_out_ptr.dtype.element_ty), mask=valid_mask[:, None] & mask_cin[None, :])
-    
+        tl.atomic_add(target_ptrs, acc.to(d_features_ptr.dtype.element_ty), mask=valid_mask[:, None] & mask_cin[None, :])
+
 @triton.autotune(
     configs=_BWD_WEIGHT_CONFIGS,
     key=['C_in', 'C_out'],
@@ -249,10 +253,11 @@ def implicit_gemm_bwd_weight_kernel(
     hash_table_keys_ptr, hash_table_vals_ptr,
     table_size,
     N, C_in, C_out,
-    lookup_stride,
+    lookup_stride_x, lookup_stride_y, lookup_stride_z,
     spatial_shape_x, spatial_shape_y, spatial_shape_z,
     BLOCK_SIZE_N: tl.constexpr, BLOCK_SIZE_C_IN: tl.constexpr,
-    BLOCK_SIZE_C_OUT: tl.constexpr, K_VOL: tl.constexpr, 
+    BLOCK_SIZE_C_OUT: tl.constexpr, K_VOL: tl.constexpr,
+    ALLOW_TF32: tl.constexpr,
 ):
     """
     Sparse Convolution Backward Weight Kernel (d_Weight)
@@ -275,55 +280,55 @@ def implicit_gemm_bwd_weight_kernel(
     num_pid_cout = (C_out + BLOCK_SIZE_C_OUT - 1) // BLOCK_SIZE_C_OUT
     pid_cin = pid_c // num_pid_cout
     pid_cout = pid_c % num_pid_cout
-    
+
     off_cin = pid_cin * BLOCK_SIZE_C_IN + tl.arange(0, BLOCK_SIZE_C_IN)  # (BLOCK_SIZE_C_IN,)
     off_cout = pid_cout * BLOCK_SIZE_C_OUT + tl.arange(0, BLOCK_SIZE_C_OUT)  # (BLOCK_SIZE_C_OUT,)
-    
+
     mask_cin = off_cin < C_in  # (BLOCK_SIZE_C_IN,)
     mask_cout = off_cout < C_out  # (BLOCK_SIZE_C_OUT,)
-    
+
     dx = tl.load(k_offsets_ptr + pid_k * 3)
     dy = tl.load(k_offsets_ptr + pid_k * 3 + 1)
     dz = tl.load(k_offsets_ptr + pid_k * 3 + 2)
-    
+
     off_n = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)  # (BLOCK_SIZE_N,)
     mask_n = off_n < N  # (BLOCK_SIZE_N,)
-    
+
     b = tl.load(coords_ptr + off_n * 4, mask=mask_n, other=0)  # (BLOCK_SIZE_N,)
     x = tl.load(coords_ptr + off_n * 4 + 1, mask=mask_n, other=0)  # (BLOCK_SIZE_N,)
     y = tl.load(coords_ptr + off_n * 4 + 2, mask=mask_n, other=0)  # (BLOCK_SIZE_N,)
     z = tl.load(coords_ptr + off_n * 4 + 3, mask=mask_n, other=0)  # (BLOCK_SIZE_N,)
-    
-    curr_x = x * lookup_stride - dx  # (BLOCK_SIZE_N,)
-    curr_y = y * lookup_stride - dy  # (BLOCK_SIZE_N,)
-    curr_z = z * lookup_stride - dz  # (BLOCK_SIZE_N,)
-    
+
+    curr_x = x * lookup_stride_x - dx  # (BLOCK_SIZE_N,)
+    curr_y = y * lookup_stride_y - dy  # (BLOCK_SIZE_N,)
+    curr_z = z * lookup_stride_z - dz  # (BLOCK_SIZE_N,)
+
     hashes = hash_coords_kernel(b, curr_x, curr_y, curr_z)  # (BLOCK_SIZE_N,)
-    keys = hash_coords_kernel2(b, curr_x, curr_y, curr_z)  # (BLOCK_SIZE_N,)
+    keys = flatten_coords_kernel(b, curr_x, curr_y, curr_z)  # (BLOCK_SIZE_N,)
     in_indices = query_hash_table_impl(
         hashes, keys, hash_table_keys_ptr, hash_table_vals_ptr,
         table_size, off_n, N, BLOCK_SIZE_N
     )  # (BLOCK_SIZE_N,)
-    
-    valid_mask = (in_indices != -1) & mask_n & (curr_x >= 0) & (curr_y >= 0) & (curr_z >= 0)
-    
+
+    valid_mask = (in_indices >= 0) & mask_n & (curr_x >= 0) & (curr_y >= 0) & (curr_z >= 0) & (curr_x < spatial_shape_x) & (curr_y < spatial_shape_y) & (curr_z < spatial_shape_z)
+
     # Clamp in_indices to avoid negative indexing
     in_indices_safe = tl.where(in_indices >= 0, in_indices, 0)
-    
+
     f_tile = tl.load(
         features_ptr + in_indices_safe[:, None] * C_in + off_cin[None, :],
         mask=valid_mask[:, None] & mask_cin[None, :],
         other=0.0
     )  # (BLOCK_SIZE_N, BLOCK_SIZE_C_IN)
-    
+
     do_tile = tl.load(
         d_out_ptr + off_n[:, None] * C_out + off_cout[None, :],
         mask=valid_mask[:, None] & mask_cout[None, :],
         other=0.0
     )  # (BLOCK_SIZE_N, BLOCK_SIZE_C_OUT)
-    
-    acc = tl.dot(tl.trans(f_tile), do_tile)
-    
+
+    acc = tl.dot(tl.trans(f_tile), do_tile, input_precision="tf32" if ALLOW_TF32 else "ieee")
+
     w_offset = (pid_k * C_in * C_out) + (off_cin[:, None] * C_out + off_cout[None, :])  # (BLOCK_SIZE_C_IN, BLOCK_SIZE_C_OUT)
     tl.atomic_add(d_weights_ptr + w_offset, acc.to(d_weights_ptr.dtype.element_ty), mask=mask_cin[:, None] & mask_cout[None, :])
 
@@ -339,12 +344,13 @@ class ConvHashOnTheFlyImplicitGEMM(torch.autograd.Function):
             hash_table_keys: 해시 테이블 키
             hash_table_vals: 해시 테이블 값
             spatial_shape: (3,) 입력 공간 크기 (X, Y, Z)
+            lookup_stride: (3,) 축별 lookup stride (sx, sy, sz)
         """
         # 입력 검증 및 차원 확인
         N_in, C_in = features.shape
         K, _, C_out = weights.shape
         N_out = coords.shape[0]
-    
+
         # 커널 실행을 위한 텐서 준비 (contiguous 필수)
         features = features.contiguous()
         weights = weights.contiguous()
@@ -353,7 +359,7 @@ class ConvHashOnTheFlyImplicitGEMM(torch.autograd.Function):
         # 출력 텐서 할당
         out_features = torch.zeros((N_out, C_out), device=features.device, dtype=features.dtype)
 
-        
+
         # Grid 설정
         grid = lambda META: (
             triton.cdiv(N_out, META['BLOCK_SIZE_N']),
@@ -372,11 +378,14 @@ class ConvHashOnTheFlyImplicitGEMM(torch.autograd.Function):
             N=N_out,
             C_in=C_in,
             C_out=C_out,
-            lookup_stride=lookup_stride,
+            lookup_stride_x=lookup_stride[0],
+            lookup_stride_y=lookup_stride[1],
+            lookup_stride_z=lookup_stride[2],
             spatial_shape_x=spatial_shape[0],
             spatial_shape_y=spatial_shape[1],
             spatial_shape_z=spatial_shape[2],
             K_VOL=K,
+            ALLOW_TF32=allow_tf32(),
         )
 
         ctx.save_for_backward(features, weights, coords, kernel_offsets, hash_table_keys, hash_table_vals)
@@ -386,7 +395,7 @@ class ConvHashOnTheFlyImplicitGEMM(torch.autograd.Function):
         ctx.N_out = N_out
         ctx.spatial_shape = spatial_shape
         ctx.lookup_stride = lookup_stride
-        
+
         return out_features
 
     @staticmethod
@@ -401,52 +410,71 @@ class ConvHashOnTheFlyImplicitGEMM(torch.autograd.Function):
         grad_output = grad_output.contiguous()
         hash_table_keys = hash_table_keys.contiguous()
         hash_table_vals = hash_table_vals.contiguous()
-        # 1. d_features
-        grad_input = torch.zeros_like(features).contiguous()
-        
-        grid_feat = lambda META: (
-            triton.cdiv(N_out, META['BLOCK_SIZE_N']),
-            triton.cdiv(C_in, META['BLOCK_SIZE_C_IN'])
-        )
-        implicit_gemm_bwd_feat_kernel[grid_feat](
-            d_out_ptr=grad_output, 
-            weights_ptr=weights,
-            d_features_ptr=grad_input,
-            coords_ptr=coords,
-            k_offsets_ptr=kernel_offsets,
-            hash_table_keys_ptr=hash_table_keys,
-            hash_table_vals_ptr=hash_table_vals,
-            table_size=len(hash_table_keys),
-            N=N_out, C_in=C_in, C_out=C_out,
-            lookup_stride=ctx.lookup_stride,
-            spatial_shape_x=ctx.spatial_shape[0],
-            spatial_shape_y=ctx.spatial_shape[1],
-            spatial_shape_z=ctx.spatial_shape[2],
-            K_VOL=K,
-        )
 
-        # 2. d_weights
-        grad_weights = torch.zeros_like(weights).contiguous()
-        grid_weight = lambda META: (
-            triton.cdiv(N_out, META['BLOCK_SIZE_N']),
-            K,
-            triton.cdiv(C_in, META['BLOCK_SIZE_C_IN']) * triton.cdiv(C_out, META['BLOCK_SIZE_C_OUT'])
+        # Accumulate gradients in fp32: atomic_add in fp16/bf16 across many
+        # contributions loses precision badly (especially for d_weights).
+        acc_dtype = torch.float32 if features.dtype in (torch.float16, torch.bfloat16) else features.dtype
+
+        grad_input = None
+        grad_weights = None
+
+        if ctx.needs_input_grad[0]:
+            grad_input = torch.zeros(features.shape, dtype=acc_dtype, device=features.device)
+            grid_feat = lambda META: (
+                triton.cdiv(N_out, META['BLOCK_SIZE_N']),
+                triton.cdiv(C_in, META['BLOCK_SIZE_C_IN'])
+            )
+            implicit_gemm_bwd_feat_kernel[grid_feat](
+                d_out_ptr=grad_output,
+                weights_ptr=weights,
+                d_features_ptr=grad_input,
+                coords_ptr=coords,
+                k_offsets_ptr=kernel_offsets,
+                hash_table_keys_ptr=hash_table_keys,
+                hash_table_vals_ptr=hash_table_vals,
+                table_size=len(hash_table_keys),
+                N=N_out, C_in=C_in, C_out=C_out,
+                lookup_stride_x=ctx.lookup_stride[0],
+                lookup_stride_y=ctx.lookup_stride[1],
+                lookup_stride_z=ctx.lookup_stride[2],
+                spatial_shape_x=ctx.spatial_shape[0],
+                spatial_shape_y=ctx.spatial_shape[1],
+                spatial_shape_z=ctx.spatial_shape[2],
+                K_VOL=K,
+            ALLOW_TF32=allow_tf32(),
+            )
+            grad_input = grad_input.to(features.dtype)
+
+        if ctx.needs_input_grad[1]:
+            grad_weights = torch.zeros(weights.shape, dtype=acc_dtype, device=weights.device)
+            grid_weight = lambda META: (
+                triton.cdiv(N_out, META['BLOCK_SIZE_N']),
+                K,
+                triton.cdiv(C_in, META['BLOCK_SIZE_C_IN']) * triton.cdiv(C_out, META['BLOCK_SIZE_C_OUT'])
+            )
+            implicit_gemm_bwd_weight_kernel[grid_weight](
+                features_ptr=features,
+                d_out_ptr=grad_output,
+                d_weights_ptr=grad_weights,
+                coords_ptr=coords,
+                k_offsets_ptr=kernel_offsets,
+                hash_table_keys_ptr=hash_table_keys,
+                hash_table_vals_ptr=hash_table_vals,
+                table_size=len(hash_table_keys),
+                N=N_out, C_in=C_in, C_out=C_out,
+                lookup_stride_x=ctx.lookup_stride[0],
+                lookup_stride_y=ctx.lookup_stride[1],
+                lookup_stride_z=ctx.lookup_stride[2],
+                spatial_shape_x=ctx.spatial_shape[0],
+                spatial_shape_y=ctx.spatial_shape[1],
+                spatial_shape_z=ctx.spatial_shape[2],
+                K_VOL=K,
+            ALLOW_TF32=allow_tf32(),
+            )
+            grad_weights = grad_weights.to(weights.dtype)
+
+        return (
+            grad_input,
+            grad_weights,
+            None, None, None, None, None, None,
         )
-        implicit_gemm_bwd_weight_kernel[grid_weight](
-            features_ptr=features,
-            d_out_ptr=grad_output,
-            d_weights_ptr=grad_weights,
-            coords_ptr=coords,
-            k_offsets_ptr=kernel_offsets,
-            hash_table_keys_ptr=hash_table_keys,
-            hash_table_vals_ptr=hash_table_vals,
-            table_size=len(hash_table_keys),
-            N=N_out, C_in=C_in, C_out=C_out,
-            lookup_stride=ctx.lookup_stride,
-            spatial_shape_x=ctx.spatial_shape[0],
-            spatial_shape_y=ctx.spatial_shape[1],
-            spatial_shape_z=ctx.spatial_shape[2],
-            K_VOL=K,
-        )
-        
-        return grad_input, grad_weights, None, None, None, None, None, None

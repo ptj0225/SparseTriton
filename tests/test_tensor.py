@@ -1,7 +1,7 @@
 import pytest
 import torch
-from sparsetriton import SparseTensor, randn
-from sparsetriton.config import set_coords_dtype, get_coords_dtype
+
+from sparsetriton import SparseTensor, cat, from_dense, randn
 
 
 class TestSparseTensorInit:
@@ -107,6 +107,141 @@ class TestSparseTensorMethods:
         r = repr(sp)
         assert "SparseTensor" in r
         assert "spatial_shape=" in r
+
+    def test_add_same_coords(self):
+        coords = torch.tensor([[0,1,2,3],[0,1,2,4],[0,1,3,3]])
+        sp1 = SparseTensor(torch.randn(3, 4), coords)
+        sp2 = sp1.replace(torch.randn(3, 4))
+        out = sp1 + sp2
+        torch.testing.assert_close(out.feats, sp1.feats + sp2.feats)
+        assert torch.equal(out.coords, sp1.coords)
+
+    def test_add_mismatched_coords_raises(self):
+        sp1 = SparseTensor(torch.randn(3, 4), torch.tensor([[0,1,2,3],[0,1,2,4],[0,1,3,3]]))
+        sp2 = SparseTensor(torch.randn(3, 4), torch.tensor([[0,1,2,3],[0,1,2,4],[0,2,3,3]]))
+        with pytest.raises(ValueError, match="identical"):
+            sp1 + sp2
+
+    def test_add_reordered_coords_raises(self):
+        coords = torch.tensor([[0,1,2,3],[0,1,2,4],[0,1,3,3]])
+        sp1 = SparseTensor(torch.randn(3, 4), coords)
+        sp2 = SparseTensor(torch.randn(3, 4), coords.flip(0))
+        with pytest.raises(ValueError, match="identical"):
+            sp1 + sp2
+
+
+class TestSparseTensorOps:
+    def _pair(self, c1=4, c2=4):
+        coords = torch.tensor([[0,1,2,3],[0,1,2,4],[1,1,3,3]])
+        sp1 = SparseTensor(torch.randn(3, c1), coords, spatial_shape=(8, 8, 8), batch_size=2)
+        sp2 = sp1.replace(torch.randn(3, c2)) if c1 == c2 else \
+            SparseTensor(torch.randn(3, c2), coords, spatial_shape=(8, 8, 8), batch_size=2)
+        return sp1, sp2
+
+    def test_device_dtype_properties(self):
+        sp, _ = self._pair()
+        assert sp.device == sp.feats.device
+        assert sp.dtype == torch.float32
+
+    def test_requires_grad(self):
+        sp, _ = self._pair()
+        assert not sp.requires_grad
+        sp.requires_grad_()
+        assert sp.requires_grad
+
+    def test_detach(self):
+        sp, _ = self._pair()
+        sp.requires_grad_()
+        det = sp.detach()
+        assert not det.requires_grad
+        assert sp.requires_grad  # original untouched
+        assert torch.equal(det.feats, sp.feats)
+        assert det._cache is sp._cache
+
+    def test_mul_scalar(self):
+        sp, _ = self._pair()
+        torch.testing.assert_close((sp * 2.0).feats, sp.feats * 2.0)
+        torch.testing.assert_close((3 * sp).feats, sp.feats * 3)
+
+    def test_mul_per_channel_tensor(self):
+        sp, _ = self._pair()
+        scale = torch.randn(4)
+        torch.testing.assert_close((sp * scale).feats, sp.feats * scale)
+
+    def test_mul_sparse(self):
+        sp1, sp2 = self._pair()
+        torch.testing.assert_close((sp1 * sp2).feats, sp1.feats * sp2.feats)
+
+    def test_mul_mismatched_coords_raises(self):
+        sp1, _ = self._pair()
+        sp2 = SparseTensor(torch.randn(3, 4), torch.tensor([[0,1,2,3],[0,1,2,4],[1,2,3,3]]))
+        with pytest.raises(ValueError, match="identical"):
+            sp1 * sp2
+
+    def test_getitem_batch(self):
+        sp, _ = self._pair()
+        sample = sp[1]
+        assert sample.batch_size == 1
+        assert sample.feats.shape == (1, 4)
+        assert torch.equal(sample.coords, torch.tensor([[0, 1, 3, 3]], dtype=sample.coords.dtype))
+        torch.testing.assert_close(sample.feats, sp.feats[2:3])
+
+    def test_getitem_negative_index(self):
+        sp, _ = self._pair()
+        assert torch.equal(sp[-1].feats, sp[1].feats)
+
+    def test_getitem_out_of_range(self):
+        sp, _ = self._pair()
+        with pytest.raises(IndexError):
+            sp[2]
+
+    def test_cat(self):
+        sp1, sp2 = self._pair(c1=4, c2=6)
+        out = cat([sp1, sp2])
+        assert out.feats.shape == (3, 10)
+        torch.testing.assert_close(out.feats, torch.cat([sp1.feats, sp2.feats], dim=1))
+        assert torch.equal(out.coords, sp1.coords)
+
+    def test_cat_mismatched_coords_raises(self):
+        sp1, _ = self._pair()
+        sp2 = SparseTensor(torch.randn(3, 4), torch.tensor([[0,1,2,3],[0,1,2,4],[1,2,3,3]]))
+        with pytest.raises(ValueError, match="identical"):
+            cat([sp1, sp2])
+
+    def test_cat_empty_list_raises(self):
+        with pytest.raises(ValueError, match="non-empty"):
+            cat([])
+
+
+class TestFromDense:
+    def test_roundtrip_values(self):
+        dense = torch.zeros(2, 4, 4, 4, 3)
+        dense[0, 1, 2, 3] = torch.tensor([1.0, 2.0, 3.0])
+        dense[1, 0, 0, 0] = torch.tensor([4.0, 5.0, 6.0])
+        sp = from_dense(dense)
+        assert sp.batch_size == 2
+        assert sp.spatial_shape == torch.Size([4, 4, 4])
+        assert sp.coords.tolist() == [[0, 1, 2, 3], [1, 0, 0, 0]]
+        torch.testing.assert_close(sp.feats, torch.tensor([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]))
+
+    def test_preserves_grad(self):
+        dense = torch.zeros(1, 2, 2, 2, 1)
+        dense[0, 0, 0, 0] = 1.0
+        dense.requires_grad_()
+        sp = from_dense(dense)
+        sp.feats.sum().backward()
+        assert dense.grad is not None
+
+    def test_invalid_ndim_raises(self):
+        with pytest.raises(ValueError, match="B, X, Y, Z, C"):
+            from_dense(torch.zeros(2, 4, 4, 4))
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+    def test_inverse_of_dense(self):
+        sp = randn((8, 8, 8), batch_size=2, nnz=20, channels=3, device="cuda")
+        sp2 = from_dense(sp.dense())
+        # randn coords are unordered; compare as sets via dense roundtrip
+        torch.testing.assert_close(sp2.dense(), sp.dense())
 
 
 class TestRandn:

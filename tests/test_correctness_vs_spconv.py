@@ -1,5 +1,5 @@
-import torch
 import pytest
+import torch
 
 try:
     import spconv.pytorch as spconv
@@ -12,9 +12,9 @@ pytestmark = [
     pytest.mark.skipif(not HAS_SPCONV, reason="spconv not installed"),
 ]
 
-from sparsetriton import SparseTensor
-from sparsetriton.nn.modules import SubMConv3D, SparseConv3D
-from sparsetriton.config import set_conv_algo, ConvAlgo
+from sparsetriton import SparseTensor  # noqa: E402
+from sparsetriton.config import ConvAlgo, set_conv_algo  # noqa: E402
+from sparsetriton.nn.modules import SubMConv3D  # noqa: E402
 
 RTOL = 1e-3
 ATOL = 1e-3

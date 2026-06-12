@@ -10,8 +10,8 @@ Example:
 """
 
 from .hash import HashTable
+from .spatial import mask_spatial_range
 from .to_dense import to_dense
 from .utils import make_ntuple
-from .spatial import mask_spatial_range
 
 __all__ = ["HashTable", "to_dense", "make_ntuple", "mask_spatial_range"]

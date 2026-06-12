@@ -15,14 +15,15 @@ Example:
     torch.Size([2, 1, 1, 1, 2])
 """
 
-import torch
-from torch.autograd import Function
 from typing import Tuple
 
+import torch
 import triton
 import triton.language as tl
+from torch.autograd import Function
 
 from sparsetriton.config import get_coords_dtype
+from sparsetriton.utils.utils import require_gpu
 
 __all__ = ["to_dense"]
 
@@ -245,6 +246,8 @@ def to_dense(
     """Convert sparse tensor to dense tensor.
 
     Scatters sparse features into a dense 5D tensor (B, C, D, H, W).
+    Requires a GPU (CUDA/ROCm) device; the operation is implemented with
+    Triton kernels.
 
     Args:
         feats: Sparse feature tensor of shape (N, C) where N is number of active points
@@ -255,23 +258,18 @@ def to_dense(
         torch.Tensor: Dense tensor of shape (B, C, D, H, W)
 
     Raises:
+        RuntimeError: If the inputs live on the CPU
         AssertionError: If shapes are incompatible
 
     Example:
         >>> import torch
         >>> from sparsetriton.utils.to_dense import to_dense
-        >>> feats = torch.tensor([[1.0], [2.0], [3.0]])
-        >>> coords = torch.tensor([[0, 0, 0, 0], [0, 0, 0, 1], [1, 0, 0, 0]])
-        >>> dense = to_dense(feats, coords, (1, 1, 2))
-        >>> dense.shape
+        >>> feats = torch.tensor([[1.0], [2.0], [3.0]], device="cuda")  # doctest: +SKIP
+        >>> coords = torch.tensor([[0, 0, 0, 0], [0, 0, 0, 1], [1, 0, 0, 0]], device="cuda")  # doctest: +SKIP
+        >>> to_dense(feats, coords, (1, 1, 2)).shape  # doctest: +SKIP
         torch.Size([2, 1, 1, 1, 2])
-        >>> dense[0, 0, 0, 0, 0].item()
-        1.0
-        >>> dense[0, 0, 0, 0, 1].item()
-        2.0
-        >>> dense[1, 0, 0, 0, 0].item()
-        3.0
     """
+    require_gpu(feats, "to_dense")
     if coords.shape[0] == 0:
         batch_size = 1
     else:

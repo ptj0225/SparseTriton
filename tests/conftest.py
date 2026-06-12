@@ -6,8 +6,8 @@ def _warmup_backward():
     if not torch.cuda.is_available():
         return
 
-    from sparsetriton.nn.functional.conv.conv import sparse_conv3d
     from sparsetriton import randn
+    from sparsetriton.nn.functional.conv.conv import sparse_conv3d
 
     device = torch.device("cuda")
 
