@@ -1,11 +1,18 @@
 from typing import Optional, Tuple, Union
 
 import torch
+import triton
+import triton.language as tl
 
 from sparsetriton import SparseTensor
 from sparsetriton.config import ConvAlgo, get_conv_algo, get_h_table_f
 from sparsetriton.utils import make_ntuple
-from sparsetriton.utils.hash import HashTable
+from sparsetriton.utils.hash import (
+    HashTable,
+    flatten_coords_kernel,
+    hash_coords_kernel,
+    query_hash_table_impl,
+)
 from sparsetriton.utils.utils import require_gpu
 
 from .funcs import ConvHashOnTheFlyImplicitGEMM
@@ -17,6 +24,73 @@ from .kmap import (
 )
 
 
+@triton.autotune(
+    configs=[
+        triton.Config({'BLOCK_SIZE': 128}, num_warps=4),
+        triton.Config({'BLOCK_SIZE': 256}, num_warps=4),
+        triton.Config({'BLOCK_SIZE': 512}, num_warps=8),
+        triton.Config({'BLOCK_SIZE': 1024}, num_warps=8),
+    ],
+    key=['tune_total'],
+)
+@triton.jit
+def compute_neighbor_indices_kernel(
+    out_coords_ptr,    # (N_out, 4) contiguous [batch, x, y, z]
+    k_offsets_ptr,     # (K, 3) contiguous
+    hash_table_keys_ptr, hash_table_vals_ptr,
+    table_size,
+    out_ptr,           # (N_out * K,) int32
+    N_out, K, tune_total,
+    stride_x, stride_y, stride_z,
+    spatial_shape_x, spatial_shape_y, spatial_shape_z,
+    BLOCK_SIZE: tl.constexpr,
+):
+    """Build the (N_out, K) neighbor-index map in a single kernel.
+
+    For each (output coordinate, kernel offset) pair, computes the input
+    position ``curr = out * stride - offset`` (the same mapping the
+    hash-on-the-fly GEMM kernels use), queries the hash table, and stores
+    the input row index or -1.
+    """
+    pid = tl.program_id(0)
+    offs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    total = N_out * K
+    mask = offs < total
+
+    n_idx = tl.where(mask, offs // K, 0)
+    k_idx = tl.where(mask, offs % K, 0)
+
+    b = tl.load(out_coords_ptr + n_idx * 4, mask=mask, other=0)
+    x = tl.load(out_coords_ptr + n_idx * 4 + 1, mask=mask, other=0)
+    y = tl.load(out_coords_ptr + n_idx * 4 + 2, mask=mask, other=0)
+    z = tl.load(out_coords_ptr + n_idx * 4 + 3, mask=mask, other=0)
+
+    dx = tl.load(k_offsets_ptr + k_idx * 3, mask=mask, other=0)
+    dy = tl.load(k_offsets_ptr + k_idx * 3 + 1, mask=mask, other=0)
+    dz = tl.load(k_offsets_ptr + k_idx * 3 + 2, mask=mask, other=0)
+
+    curr_x = x * stride_x - dx
+    curr_y = y * stride_y - dy
+    curr_z = z * stride_z - dz
+
+    hashes = hash_coords_kernel(b, curr_x, curr_y, curr_z)
+    keys = flatten_coords_kernel(b, curr_x, curr_y, curr_z)
+    in_indices = query_hash_table_impl(
+        hashes, keys, hash_table_keys_ptr, hash_table_vals_ptr,
+        table_size, offs, total, BLOCK_SIZE,
+    )
+
+    # Out-of-range positions can produce corrupted packed keys (sign
+    # extension), so the bounds check must mask the query result.
+    in_bounds = (
+        (curr_x >= 0) & (curr_x < spatial_shape_x)
+        & (curr_y >= 0) & (curr_y < spatial_shape_y)
+        & (curr_z >= 0) & (curr_z < spatial_shape_z)
+    )
+    result = tl.where(mask & in_bounds, in_indices, -1)
+    tl.store(out_ptr + offs, result, mask=mask)
+
+
 def compute_neighbor_indices(
     in_hash_table: HashTable,
     out_coords: torch.Tensor,
@@ -26,7 +100,8 @@ def compute_neighbor_indices(
 ) -> torch.Tensor:
     """Compute neighbor indices for each output coordinate.
 
-    Vectorized PyTorch implementation for speed.
+    Single Triton kernel: coordinate expansion, bounds check, and hash
+    query are fused, with no host synchronization.
 
     Args:
         in_hash_table: Hash table mapping input coordinates to indices
@@ -42,40 +117,27 @@ def compute_neighbor_indices(
     K = kernel_offsets.shape[0]
     device = out_coords.device
 
-    # Expand out_coords: (N_out, 1, 4) -> (N_out, K, 4)
-    out_coords_expanded = out_coords.unsqueeze(1).expand(-1, K, -1)  # (N_out, K, 4)
+    neighbor_indices = torch.empty((N_out, K), dtype=torch.int32, device=device)
+    if N_out == 0 or K == 0:
+        return neighbor_indices
 
-    # Expand kernel_offsets: (1, K, 3) -> (N_out, K, 3)
-    kernel_offsets_expanded = kernel_offsets.unsqueeze(0).expand(N_out, -1, -1)  # (N_out, K, 3)
+    out_coords = out_coords.contiguous()
+    kernel_offsets = kernel_offsets.contiguous()
+    total = N_out * K
+    grid = lambda meta: (triton.cdiv(total, meta['BLOCK_SIZE']),)
 
-    # Compute neighbor coords: input_coord = output_coord * stride - kernel_offset
-    # (matches ImplicitHashFlyGEMM: curr_x = x * lookup_stride - dx)
-    neighbor_coords = out_coords_expanded.clone()
-    neighbor_coords[:, :, 1] = out_coords_expanded[:, :, 1] * stride[0] - kernel_offsets_expanded[:, :, 0]
-    neighbor_coords[:, :, 2] = out_coords_expanded[:, :, 2] * stride[1] - kernel_offsets_expanded[:, :, 1]
-    neighbor_coords[:, :, 3] = out_coords_expanded[:, :, 3] * stride[2] - kernel_offsets_expanded[:, :, 2]
-
-    # Check bounds
-    valid = (
-        (neighbor_coords[:, :, 1] >= 0) & (neighbor_coords[:, :, 1] < spatial_shape[0]) &
-        (neighbor_coords[:, :, 2] >= 0) & (neighbor_coords[:, :, 2] < spatial_shape[1]) &
-        (neighbor_coords[:, :, 3] >= 0) & (neighbor_coords[:, :, 3] < spatial_shape[2])
+    compute_neighbor_indices_kernel[grid](
+        out_coords,
+        kernel_offsets,
+        in_hash_table.table_keys,
+        in_hash_table.table_values,
+        len(in_hash_table.table_keys),
+        neighbor_indices,
+        N_out, K,
+        triton.next_power_of_2(total),
+        stride[0], stride[1], stride[2],
+        spatial_shape[0], spatial_shape[1], spatial_shape[2],
     )
-
-    # Flatten for batch query
-    neighbor_coords_flat = neighbor_coords.reshape(-1, 4)  # (N_out * K, 4)
-    valid_flat = valid.reshape(-1)  # (N_out * K,)
-
-    # Query hash table
-    indices_flat = torch.full((N_out * K,), -1, dtype=torch.int32, device=device)
-    if valid_flat.any():
-        valid_coords = neighbor_coords_flat[valid_flat]
-        queried_indices = in_hash_table.query(valid_coords)
-        indices_flat[valid_flat] = queried_indices
-
-    # Reshape back
-    neighbor_indices = indices_flat.reshape(N_out, K)
-
     return neighbor_indices
 
 def sparse_conv3d(

@@ -352,6 +352,39 @@ class TestNonCubicKernels:
             SubMConv3D(4, 8, kernel_size=3, stride=2)
 
 
+class TestNeedsInputGrad:
+    """backward must only compute the gradients autograd actually needs."""
+
+    def _run(self, algo_name, feat_grad, weight_grad):
+        device = _cuda()
+        from sparsetriton.config import ConvAlgo, get_conv_algo, set_conv_algo
+        old = get_conv_algo()
+        set_conv_algo(getattr(ConvAlgo, algo_name))
+        try:
+            torch.manual_seed(0)
+            sp = randn((10, 10, 10), batch_size=1, channels=4, nnz=40, device=device)
+            feats = sp.F.detach().clone().requires_grad_(feat_grad)
+            sp.F = feats
+            weight = (torch.rand(27, 4, 8, device=device) / 27).requires_grad_(weight_grad)
+            out = sparse_conv3d(sp, weight, kernel_size=3, submanifold=True)
+            out.feats.sum().backward()
+            return feats, weight
+        finally:
+            set_conv_algo(old)
+
+    @pytest.mark.parametrize("algo_name", ["PrecomputedNeighborGEMM", "ImplicitHashFlyGEMM"])
+    def test_frozen_weight(self, algo_name):
+        feats, weight = self._run(algo_name, feat_grad=True, weight_grad=False)
+        assert feats.grad is not None and torch.isfinite(feats.grad).all()
+        assert weight.grad is None
+
+    @pytest.mark.parametrize("algo_name", ["PrecomputedNeighborGEMM", "ImplicitHashFlyGEMM"])
+    def test_frozen_features(self, algo_name):
+        feats, weight = self._run(algo_name, feat_grad=False, weight_grad=True)
+        assert feats.grad is None
+        assert weight.grad is not None and torch.isfinite(weight.grad).all()
+
+
 class TestSparseInverseConv:
     """Inverse conv must restore the reference coordinates exactly and match
     a dense transposed conv evaluated at those positions."""

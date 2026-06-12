@@ -410,60 +410,64 @@ class ConvHashOnTheFlyImplicitGEMM(torch.autograd.Function):
         # contributions loses precision badly (especially for d_weights).
         acc_dtype = torch.float32 if features.dtype in (torch.float16, torch.bfloat16) else features.dtype
 
-        # 1. d_features
-        grad_input = torch.zeros(features.shape, dtype=acc_dtype, device=features.device)
+        grad_input = None
+        grad_weights = None
 
-        grid_feat = lambda META: (
-            triton.cdiv(N_out, META['BLOCK_SIZE_N']),
-            triton.cdiv(C_in, META['BLOCK_SIZE_C_IN'])
-        )
-        implicit_gemm_bwd_feat_kernel[grid_feat](
-            d_out_ptr=grad_output,
-            weights_ptr=weights,
-            d_features_ptr=grad_input,
-            coords_ptr=coords,
-            k_offsets_ptr=kernel_offsets,
-            hash_table_keys_ptr=hash_table_keys,
-            hash_table_vals_ptr=hash_table_vals,
-            table_size=len(hash_table_keys),
-            N=N_out, C_in=C_in, C_out=C_out,
-            lookup_stride_x=ctx.lookup_stride[0],
-            lookup_stride_y=ctx.lookup_stride[1],
-            lookup_stride_z=ctx.lookup_stride[2],
-            spatial_shape_x=ctx.spatial_shape[0],
-            spatial_shape_y=ctx.spatial_shape[1],
-            spatial_shape_z=ctx.spatial_shape[2],
-            K_VOL=K,
-        )
+        if ctx.needs_input_grad[0]:
+            grad_input = torch.zeros(features.shape, dtype=acc_dtype, device=features.device)
+            grid_feat = lambda META: (
+                triton.cdiv(N_out, META['BLOCK_SIZE_N']),
+                triton.cdiv(C_in, META['BLOCK_SIZE_C_IN'])
+            )
+            implicit_gemm_bwd_feat_kernel[grid_feat](
+                d_out_ptr=grad_output,
+                weights_ptr=weights,
+                d_features_ptr=grad_input,
+                coords_ptr=coords,
+                k_offsets_ptr=kernel_offsets,
+                hash_table_keys_ptr=hash_table_keys,
+                hash_table_vals_ptr=hash_table_vals,
+                table_size=len(hash_table_keys),
+                N=N_out, C_in=C_in, C_out=C_out,
+                lookup_stride_x=ctx.lookup_stride[0],
+                lookup_stride_y=ctx.lookup_stride[1],
+                lookup_stride_z=ctx.lookup_stride[2],
+                spatial_shape_x=ctx.spatial_shape[0],
+                spatial_shape_y=ctx.spatial_shape[1],
+                spatial_shape_z=ctx.spatial_shape[2],
+                K_VOL=K,
+            )
+            grad_input = grad_input.to(features.dtype)
 
-        # 2. d_weights
-        grad_weights = torch.zeros(weights.shape, dtype=acc_dtype, device=weights.device)
-        grid_weight = lambda META: (
-            triton.cdiv(N_out, META['BLOCK_SIZE_N']),
-            K,
-            triton.cdiv(C_in, META['BLOCK_SIZE_C_IN']) * triton.cdiv(C_out, META['BLOCK_SIZE_C_OUT'])
-        )
-        implicit_gemm_bwd_weight_kernel[grid_weight](
-            features_ptr=features,
-            d_out_ptr=grad_output,
-            d_weights_ptr=grad_weights,
-            coords_ptr=coords,
-            k_offsets_ptr=kernel_offsets,
-            hash_table_keys_ptr=hash_table_keys,
-            hash_table_vals_ptr=hash_table_vals,
-            table_size=len(hash_table_keys),
-            N=N_out, C_in=C_in, C_out=C_out,
-            lookup_stride_x=ctx.lookup_stride[0],
-            lookup_stride_y=ctx.lookup_stride[1],
-            lookup_stride_z=ctx.lookup_stride[2],
-            spatial_shape_x=ctx.spatial_shape[0],
-            spatial_shape_y=ctx.spatial_shape[1],
-            spatial_shape_z=ctx.spatial_shape[2],
-            K_VOL=K,
-        )
+        if ctx.needs_input_grad[1]:
+            grad_weights = torch.zeros(weights.shape, dtype=acc_dtype, device=weights.device)
+            grid_weight = lambda META: (
+                triton.cdiv(N_out, META['BLOCK_SIZE_N']),
+                K,
+                triton.cdiv(C_in, META['BLOCK_SIZE_C_IN']) * triton.cdiv(C_out, META['BLOCK_SIZE_C_OUT'])
+            )
+            implicit_gemm_bwd_weight_kernel[grid_weight](
+                features_ptr=features,
+                d_out_ptr=grad_output,
+                d_weights_ptr=grad_weights,
+                coords_ptr=coords,
+                k_offsets_ptr=kernel_offsets,
+                hash_table_keys_ptr=hash_table_keys,
+                hash_table_vals_ptr=hash_table_vals,
+                table_size=len(hash_table_keys),
+                N=N_out, C_in=C_in, C_out=C_out,
+                lookup_stride_x=ctx.lookup_stride[0],
+                lookup_stride_y=ctx.lookup_stride[1],
+                lookup_stride_z=ctx.lookup_stride[2],
+                spatial_shape_x=ctx.spatial_shape[0],
+                spatial_shape_y=ctx.spatial_shape[1],
+                spatial_shape_z=ctx.spatial_shape[2],
+                K_VOL=K,
+            )
+            grad_weights = grad_weights.to(weights.dtype)
 
         return (
-            grad_input.to(features.dtype),
-            grad_weights.to(weights.dtype),
+            grad_input,
+            grad_weights,
             None, None, None, None, None, None,
         )

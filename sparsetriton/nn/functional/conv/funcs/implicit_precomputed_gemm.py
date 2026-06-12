@@ -290,39 +290,44 @@ class ConvPrecomputedNeighborGEMM(torch.autograd.Function):
         # contributions loses precision badly (especially for d_weights).
         acc_dtype = torch.float32 if features.dtype in (torch.float16, torch.bfloat16) else features.dtype
 
-        # d_features
-        grad_input = torch.zeros(features.shape, dtype=acc_dtype, device=features.device)
-        grid_feat = lambda META: (
-            triton.cdiv(N_out, META['BLOCK_SIZE_N']),
-            triton.cdiv(C_in, META['BLOCK_SIZE_C_IN'])
-        )
-        precomputed_bwd_feat_kernel[grid_feat](
-            d_out_ptr=grad_output,
-            weights_ptr=weights,
-            d_features_ptr=grad_input,
-            neighbor_indices_ptr=neighbor_indices,
-            N_out=N_out,
-            C_in=C_in,
-            C_out=C_out,
-            K_VOL=K,
-        )
+        grad_input = None
+        grad_weights = None
 
-        # d_weights
-        grad_weights = torch.zeros(weights.shape, dtype=acc_dtype, device=weights.device)
-        grid_weight = lambda META: (
-            triton.cdiv(N_out, META['BLOCK_SIZE_N']),
-            K,
-            triton.cdiv(C_in, META['BLOCK_SIZE_C_IN']) * triton.cdiv(C_out, META['BLOCK_SIZE_C_OUT'])
-        )
-        precomputed_bwd_weight_kernel[grid_weight](
-            features_ptr=features,
-            d_out_ptr=grad_output,
-            d_weights_ptr=grad_weights,
-            neighbor_indices_ptr=neighbor_indices,
-            N_out=N_out,
-            C_in=C_in,
-            C_out=C_out,
-            K_VOL=K,
-        )
+        if ctx.needs_input_grad[0]:
+            grad_input = torch.zeros(features.shape, dtype=acc_dtype, device=features.device)
+            grid_feat = lambda META: (
+                triton.cdiv(N_out, META['BLOCK_SIZE_N']),
+                triton.cdiv(C_in, META['BLOCK_SIZE_C_IN'])
+            )
+            precomputed_bwd_feat_kernel[grid_feat](
+                d_out_ptr=grad_output,
+                weights_ptr=weights,
+                d_features_ptr=grad_input,
+                neighbor_indices_ptr=neighbor_indices,
+                N_out=N_out,
+                C_in=C_in,
+                C_out=C_out,
+                K_VOL=K,
+            )
+            grad_input = grad_input.to(features.dtype)
 
-        return grad_input.to(features.dtype), grad_weights.to(weights.dtype), None
+        if ctx.needs_input_grad[1]:
+            grad_weights = torch.zeros(weights.shape, dtype=acc_dtype, device=weights.device)
+            grid_weight = lambda META: (
+                triton.cdiv(N_out, META['BLOCK_SIZE_N']),
+                K,
+                triton.cdiv(C_in, META['BLOCK_SIZE_C_IN']) * triton.cdiv(C_out, META['BLOCK_SIZE_C_OUT'])
+            )
+            precomputed_bwd_weight_kernel[grid_weight](
+                features_ptr=features,
+                d_out_ptr=grad_output,
+                d_weights_ptr=grad_weights,
+                neighbor_indices_ptr=neighbor_indices,
+                N_out=N_out,
+                C_in=C_in,
+                C_out=C_out,
+                K_VOL=K,
+            )
+            grad_weights = grad_weights.to(weights.dtype)
+
+        return grad_input, grad_weights, None
