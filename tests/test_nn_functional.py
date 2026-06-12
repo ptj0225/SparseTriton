@@ -1,5 +1,6 @@
 import pytest
 import torch
+
 from sparsetriton import SparseTensor, randn
 from sparsetriton.nn.functional import sparse_batch_norm, sparse_pooling, sparse_upsample
 

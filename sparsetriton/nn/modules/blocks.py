@@ -5,15 +5,15 @@ This module provides common building blocks used in sparse convolution networks
 for autonomous driving and 3D point cloud processing.
 """
 
+from typing import List, Tuple, Union
+
 import numpy as np
-from typing import Union, List, Tuple
-import torch
 from torch import nn
 
 from sparsetriton import SparseTensor
-from sparsetriton.nn.modules import SparseConv3D, SubMConv3D, SparseConvTransposed3D
-from sparsetriton.nn.modules.norm import SparseBatchNorm
 from sparsetriton.nn.modules.activation import ReLU
+from sparsetriton.nn.modules.conv import SparseConvTransposed3D, SubMConv3D
+from sparsetriton.nn.modules.norm import SparseBatchNorm
 
 __all__ = ["SparseConvBlock", "SparseConvTransposeBlock", "SparseResBlock"]
 

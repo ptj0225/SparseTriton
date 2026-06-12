@@ -15,13 +15,14 @@ Example:
 """
 
 from typing import Tuple
+
 import torch
-from sparsetriton import SparseTensor
 import triton
 import triton.language as tl
+
+from sparsetriton import SparseTensor
 from sparsetriton.utils.hash import flatten_coord, unflatten_coord
 from sparsetriton.utils.utils import require_gpu
-
 
 # --- Sparse Pooling ---
 
@@ -535,7 +536,6 @@ class SparseUpsampleFunction(torch.autograd.Function):
         scale_factor = ctx.scale_factor
 
         grad_input_feats = torch.zeros((N_IN, C), device=grad_output.device, dtype=grad_output.dtype)
-        grad_input_coords = None
         grid = lambda meta: (triton.cdiv(N_IN, meta["BLOCK_SIZE_N"]),)
         BLOCK_SIZE_C = 64
         if C < 64:

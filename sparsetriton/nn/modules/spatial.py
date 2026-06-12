@@ -13,7 +13,9 @@ Example:
 """
 
 from typing import Literal
+
 import torch.nn as nn
+
 from sparsetriton import SparseTensor
 from sparsetriton.nn.functional import sparse_pooling, sparse_upsample
 

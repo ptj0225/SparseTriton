@@ -15,6 +15,7 @@ Example:
 """
 
 from torch import nn
+
 from sparsetriton import SparseTensor
 
 __all__ = ["ReLU", "LeakyReLU", "SiLU", "GELU", "Sigmoid", "Tanh"]

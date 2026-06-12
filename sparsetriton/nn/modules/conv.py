@@ -15,12 +15,11 @@ Example:
 """
 
 import math
-from typing import Dict, List, Tuple, Union
+from typing import Tuple, Union
 
 import torch
 from torch import nn
 
-import sparsetriton
 from sparsetriton import SparseTensor
 from sparsetriton.nn import functional as F
 from sparsetriton.utils import make_ntuple

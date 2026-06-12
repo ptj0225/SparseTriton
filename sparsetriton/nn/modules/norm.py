@@ -16,6 +16,7 @@ Example:
 
 import torch
 from torch import nn
+
 from sparsetriton import SparseTensor
 from sparsetriton.nn.functional.norm import sparse_batch_norm
 

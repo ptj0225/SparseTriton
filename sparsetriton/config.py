@@ -14,9 +14,10 @@ Example:
     True
 """
 
-import torch
 from enum import Enum
-from typing import Optional
+
+import torch
+
 
 class ConvAlgo(Enum):
     """Enumeration of available sparse convolution algorithms.

@@ -10,8 +10,9 @@ Example:
     (1, 2, 3, 4)
 """
 
+from typing import Any, List, Tuple, Union
+
 import torch
-from typing import Union, Tuple, List, Any
 
 
 def make_ntuple(value: Union[int, float, Tuple[Any, ...], List[Any]], n: int) -> Tuple[Any, ...]:

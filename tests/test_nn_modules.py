@@ -1,22 +1,23 @@
 import pytest
 import torch
+
 from sparsetriton import SparseTensor, randn
 from sparsetriton.nn.modules import (
-    SparseConv3D,
-    SubMConv3D,
-    SparseConvTransposed3D,
-    SparseLinear,
-    SparseBatchNorm,
-    SparseLayerNorm,
-    ReLU,
-    LeakyReLU,
-    SiLU,
     GELU,
+    LeakyReLU,
+    ReLU,
     Sigmoid,
-    Tanh,
+    SiLU,
+    SparseBatchNorm,
+    SparseConv3D,
+    SparseConvTransposed3D,
+    SparseDownsample,
+    SparseLayerNorm,
+    SparseLinear,
     SparsePooling,
     SparseUpsample,
-    SparseDownsample,
+    SubMConv3D,
+    Tanh,
 )
 
 

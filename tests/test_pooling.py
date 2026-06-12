@@ -1,8 +1,9 @@
 import pytest
 import torch
+
 from sparsetriton import SparseTensor, randn
 from sparsetriton.nn.functional import sparse_pooling, sparse_upsample
-from sparsetriton.nn.modules import SparsePooling, SparseUpsample, SparseDownsample
+from sparsetriton.nn.modules import SparseDownsample, SparsePooling, SparseUpsample
 
 
 def _cuda():

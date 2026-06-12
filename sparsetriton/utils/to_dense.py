@@ -15,12 +15,12 @@ Example:
     torch.Size([2, 1, 1, 1, 2])
 """
 
-import torch
-from torch.autograd import Function
 from typing import Tuple
 
+import torch
 import triton
 import triton.language as tl
+from torch.autograd import Function
 
 from sparsetriton.config import get_coords_dtype
 from sparsetriton.utils.utils import require_gpu

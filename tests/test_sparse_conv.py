@@ -1,6 +1,7 @@
 import pytest
 import torch
 import torch.nn.functional as F
+
 from sparsetriton import SparseTensor, randn
 from sparsetriton.nn.functional import sparse_conv3d
 
@@ -261,7 +262,7 @@ class TestNeighborCache:
         sp = randn((8, 8, 8), batch_size=1, channels=4, nnz=30, device=device)
         weight = torch.randn(27, 4, 4, device=device)
 
-        from sparsetriton.config import set_conv_algo, get_conv_algo, ConvAlgo
+        from sparsetriton.config import ConvAlgo, get_conv_algo, set_conv_algo
         old = get_conv_algo()
         set_conv_algo(ConvAlgo.ImplicitHashFlyGEMM)
         try:
@@ -282,7 +283,7 @@ class TestFp16GradAccumulation:
     @pytest.mark.parametrize("algo_name", ["PrecomputedNeighborGEMM", "ImplicitHashFlyGEMM"])
     def test_fp16_grads_match_fp32_path(self, algo_name):
         device = _cuda()
-        from sparsetriton.config import set_conv_algo, get_conv_algo, ConvAlgo
+        from sparsetriton.config import ConvAlgo, get_conv_algo, set_conv_algo
 
         torch.manual_seed(0)
         old = get_conv_algo()

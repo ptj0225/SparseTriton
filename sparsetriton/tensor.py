@@ -14,12 +14,13 @@ Example:
     torch.Size([10, 4])
 """
 
+from typing import Any, Dict, List, Optional, Tuple, Union
+
 import torch
-from typing import Optional, Tuple, Union, Dict, Any, List
 
 from sparsetriton.config import get_coords_dtype
-from sparsetriton.utils.to_dense import to_dense
 from sparsetriton.utils.hash import HashTable
+from sparsetriton.utils.to_dense import to_dense
 
 __all__ = ["SparseTensor", "randn"]
 

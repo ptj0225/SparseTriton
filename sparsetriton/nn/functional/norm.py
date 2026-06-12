@@ -16,6 +16,7 @@ Example:
 from typing import Optional
 
 import torch
+
 from sparsetriton import SparseTensor
 
 

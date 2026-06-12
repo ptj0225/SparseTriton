@@ -1,6 +1,7 @@
 import pytest
 import torch
-from sparsetriton.utils.hash import HashTable, flatten_coord, unflatten_coord, hash_coords
+
+from sparsetriton.utils.hash import HashTable, flatten_coord, hash_coords, unflatten_coord
 
 
 class TestFlattenCoord:
@@ -136,7 +137,7 @@ class TestHashTable:
         device = _cuda()
         # Load factor 1.0 with a tiny probe budget: insertion cannot place
         # every key, and that must surface as an error, not silent loss.
-        from sparsetriton.config import set_h_table_max_p, get_h_table_max_p
+        from sparsetriton.config import get_h_table_max_p, set_h_table_max_p
 
         n = 4096
         flat = torch.randperm(64 * 64 * 64, generator=torch.Generator().manual_seed(0))[:n]

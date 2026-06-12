@@ -1,4 +1,5 @@
 import pytest
+
 from sparsetriton.utils import make_ntuple
 
 

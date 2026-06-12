@@ -1,7 +1,7 @@
 import pytest
 import torch
+
 from sparsetriton import SparseTensor, randn
-from sparsetriton.config import set_coords_dtype, get_coords_dtype
 
 
 class TestSparseTensorInit:

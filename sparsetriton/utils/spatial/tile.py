@@ -45,8 +45,9 @@ def mask_spatial_range(
 ):
     N = coords.shape[0]
     mask = torch.full((N,), True, dtype=torch.bool, device=coords.device)
-    if N ==0: return mask
-    
+    if N == 0:
+        return mask
+
     # [핵심] Dtype에 따른 Min/Max 값 추출
     # coords의 dtype을 확인하여 정수/실수 여부에 따라 극한값 설정
     if coords.dtype.is_floating_point:
@@ -72,7 +73,7 @@ def mask_spatial_range(
 
     # Grid
     grid = lambda meta: (triton.cdiv(N, meta['BLOCK_SIZE']), )
-    
+
     mask_spatial_range_kernel[grid](
         coords,
         int(x_min), int(x_max),

@@ -1,13 +1,15 @@
+from typing import Tuple, Union
+
 import torch
+
 from sparsetriton import SparseTensor
+from sparsetriton.config import ConvAlgo, get_conv_algo, get_h_table_f
 from sparsetriton.utils.hash import HashTable
 from sparsetriton.utils.utils import require_gpu
-from typing import Tuple, Union
 
 from .funcs import ConvHashOnTheFlyImplicitGEMM
 from .funcs.implicit_precomputed_gemm import ConvPrecomputedNeighborGEMM
 from .kmap import build_out_coords
-from sparsetriton.config import get_h_table_f, get_conv_algo, ConvAlgo
 
 
 def compute_neighbor_indices(
@@ -20,9 +22,9 @@ def compute_neighbor_indices(
     dilation: int = 1,
 ) -> torch.Tensor:
     """Compute neighbor indices for each output coordinate.
-    
+
     Vectorized PyTorch implementation for speed.
-    
+
     Args:
         in_hash_table: Hash table mapping input coordinates to indices
         out_coords: (N_out, 4) output coordinates [batch, x, y, z]
@@ -31,48 +33,48 @@ def compute_neighbor_indices(
         stride: Convolution stride
         padding: Convolution padding (unused - already in kernel_offsets)
         dilation: Convolution dilation (unused - already in kernel_offsets)
-    
+
     Returns:
         neighbor_indices: (N_out, K) tensor of input indices (-1 if not found)
     """
     N_out = out_coords.shape[0]
     K = kernel_offsets.shape[0]
     device = out_coords.device
-    
+
     # Expand out_coords: (N_out, 1, 4) -> (N_out, K, 4)
     out_coords_expanded = out_coords.unsqueeze(1).expand(-1, K, -1)  # (N_out, K, 4)
-    
+
     # Expand kernel_offsets: (1, K, 3) -> (N_out, K, 3)
     kernel_offsets_expanded = kernel_offsets.unsqueeze(0).expand(N_out, -1, -1)  # (N_out, K, 3)
-    
+
     # Compute neighbor coords: input_coord = output_coord * stride - kernel_offset
     # (matches ImplicitHashFlyGEMM: curr_x = x * lookup_stride - dx)
     neighbor_coords = out_coords_expanded.clone()
     neighbor_coords[:, :, 1] = out_coords_expanded[:, :, 1] * stride - kernel_offsets_expanded[:, :, 0]
     neighbor_coords[:, :, 2] = out_coords_expanded[:, :, 2] * stride - kernel_offsets_expanded[:, :, 1]
     neighbor_coords[:, :, 3] = out_coords_expanded[:, :, 3] * stride - kernel_offsets_expanded[:, :, 2]
-    
+
     # Check bounds
     valid = (
         (neighbor_coords[:, :, 1] >= 0) & (neighbor_coords[:, :, 1] < spatial_shape[0]) &
         (neighbor_coords[:, :, 2] >= 0) & (neighbor_coords[:, :, 2] < spatial_shape[1]) &
         (neighbor_coords[:, :, 3] >= 0) & (neighbor_coords[:, :, 3] < spatial_shape[2])
     )
-    
+
     # Flatten for batch query
     neighbor_coords_flat = neighbor_coords.reshape(-1, 4)  # (N_out * K, 4)
     valid_flat = valid.reshape(-1)  # (N_out * K,)
-    
+
     # Query hash table
     indices_flat = torch.full((N_out * K,), -1, dtype=torch.int32, device=device)
     if valid_flat.any():
         valid_coords = neighbor_coords_flat[valid_flat]
         queried_indices = in_hash_table.query(valid_coords)
         indices_flat[valid_flat] = queried_indices
-    
+
     # Reshape back
     neighbor_indices = indices_flat.reshape(N_out, K)
-    
+
     return neighbor_indices
 
 def sparse_conv3d(
@@ -113,7 +115,7 @@ def sparse_conv3d(
         s = stride[0]
     else:
         s = stride
-        
+
     if isinstance(dilation, tuple):
         assert dilation[0] == dilation[1] == dilation[2], "Only uniform dilation supported for now"
         d = dilation[0]
@@ -128,16 +130,16 @@ def sparse_conv3d(
         p = padding[0]
     else:
         p = padding
-    
+
     if submanifold:
         assert not transposed, "Submanifold convolution does not support transposed=True"
 
     device = tensor.F.device
     K, C_in, C_out = weight.shape
-    
+
     assert C_in == tensor.F.shape[1], f"Input channels in weight({C_in}) and tensor({tensor.F.shape[1]}) must match"
     assert K == k_size**3, f"Kernel size in weight({K}) and argument({k_size**3}) must match"
-    
+
     algo = get_conv_algo()
     cache_key = (k_size, s, p, d, submanifold, transposed)
 

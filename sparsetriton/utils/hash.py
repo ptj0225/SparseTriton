@@ -281,7 +281,7 @@ def query_hash_table_impl(
     active_mask = idx < N
     probe_step = 0
     result = tl.full((BLOCK_SIZE,), -1, dtype=tl.int32)
-    
+
     # While loop for early exit
     while (tl.max(active_mask.to(tl.int32), axis=0) > 0) & (probe_step < max_probe_step):
         curr_hash = get_probe_offsets_impl(hashes, probe_step, table_size)
@@ -292,7 +292,7 @@ def query_hash_table_impl(
         result = tl.where(found_mask, val, result)
         active_mask = active_mask & (~found_mask) & (~empty_mask)
         probe_step += 1
-    
+
     return result
 
 
