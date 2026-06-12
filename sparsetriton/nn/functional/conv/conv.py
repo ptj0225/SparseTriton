@@ -138,11 +138,32 @@ def sparse_conv3d(
     assert C_in == tensor.F.shape[1], f"Input channels in weight({C_in}) and tensor({tensor.F.shape[1]}) must match"
     assert K == k_size**3, f"Kernel size in weight({K}) and argument({k_size**3}) must match"
     
+    algo = get_conv_algo()
+    cache_key = (k_size, s, p, d, submanifold, transposed)
+
+    cached = (
+        tensor._cache.neighbor_indices.get(cache_key)
+        if algo == ConvAlgo.PrecomputedNeighborGEMM
+        else None
+    )
+    if cached is not None:
+        # Cache hit: skip hash table construction and build_out_coords entirely.
+        out_coords, neighbor_indices, new_spatial_shape = cached
+        out_feats = ConvPrecomputedNeighborGEMM.apply(
+            tensor.F,
+            weight,
+            neighbor_indices,
+        )
+        return _finalize_conv_output(tensor, out_feats, out_coords, new_spatial_shape, bias, submanifold)
+
     if transposed and s > 1:
-        in_hash_table = HashTable(int(tensor.C.shape[0] * get_h_table_f()), device=device)
-        key_coords = tensor.C.clone()
-        key_coords[:, 1:] *= s
-        in_hash_table.insert(key_coords)
+        in_hash_table = tensor._cache.scaled_hashtables.get(s)
+        if in_hash_table is None:
+            in_hash_table = HashTable(int(tensor.C.shape[0] * get_h_table_f()), device=device)
+            key_coords = tensor.C.clone()
+            key_coords[:, 1:] *= s
+            in_hash_table.insert(key_coords)
+            tensor._cache.scaled_hashtables[s] = in_hash_table
     else:
         if tensor._cache.hashtable is not None:
             in_hash_table = tensor._cache.hashtable
@@ -150,7 +171,7 @@ def sparse_conv3d(
             in_hash_table = HashTable(int(tensor.C.shape[0] * get_h_table_f()), device=device)
             in_hash_table.insert(tensor.C)
             tensor._cache.hashtable = in_hash_table
-        
+
     out_coords, new_spatial_shape, kernel_offsets = build_out_coords(
         tensor.C,
         tensor.spatial_shape,
@@ -168,31 +189,21 @@ def sparse_conv3d(
             spatial_shape=new_spatial_shape,
             batch_size=tensor.batch_size,
         )
-    
-    algo = get_conv_algo()
 
     if algo == ConvAlgo.PrecomputedNeighborGEMM:
-        # Pre-compute neighbor indices with caching
-        cache_key = (k_size, s, p, d, submanifold, transposed)
-        
-        if cache_key in tensor._cache.neighbor_indices:
-            # Use cached neighbor indices
-            out_coords, neighbor_indices, new_spatial_shape = tensor._cache.neighbor_indices[cache_key]
+        if transposed and s > 1:
+            spatial_shape_for_lookup = tuple(x * s for x in tensor.spatial_shape)
         else:
-            # Compute and cache
-            if transposed and s > 1:
-                spatial_shape_for_lookup = tuple(x * s for x in tensor.spatial_shape)
-            else:
-                spatial_shape_for_lookup = tensor.spatial_shape
-            
-            neighbor_indices = compute_neighbor_indices(
-                in_hash_table, out_coords, kernel_offsets, spatial_shape_for_lookup, 
-                s if not transposed else 1, p, d
-            )
-            
-            # Cache for future use
-            tensor._cache.neighbor_indices[cache_key] = (out_coords, neighbor_indices, new_spatial_shape)
-        
+            spatial_shape_for_lookup = tensor.spatial_shape
+
+        neighbor_indices = compute_neighbor_indices(
+            in_hash_table, out_coords, kernel_offsets, spatial_shape_for_lookup,
+            s if not transposed else 1, p, d
+        )
+
+        # Cache for future use
+        tensor._cache.neighbor_indices[cache_key] = (out_coords, neighbor_indices, new_spatial_shape)
+
         out_feats = ConvPrecomputedNeighborGEMM.apply(
             tensor.F,
             weight,
@@ -229,8 +240,20 @@ def sparse_conv3d(
     else:
         raise ValueError(f"Unsupported convolution algorithm: {algo!r}")
 
+    return _finalize_conv_output(tensor, out_feats, out_coords, new_spatial_shape, bias, submanifold)
+
+
+def _finalize_conv_output(
+    tensor: SparseTensor,
+    out_feats: torch.Tensor,
+    out_coords: torch.Tensor,
+    new_spatial_shape,
+    bias: torch.Tensor,
+    submanifold: bool,
+) -> SparseTensor:
+    """Apply bias and wrap convolution results into a SparseTensor."""
     if bias is not None:
-        out_feats += bias
+        out_feats = out_feats + bias
 
     if submanifold:
         if out_coords.shape == tensor.C.shape and torch.equal(out_coords, tensor.C):

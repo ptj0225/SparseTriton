@@ -230,3 +230,47 @@ class TestOutputCoordDeterminism:
         )
         assert isinstance(new_shape, tuple)
         assert all(isinstance(s, int) for s in new_shape)
+
+
+class TestNeighborCache:
+    def test_cache_hit_skips_out_coords_rebuild(self, monkeypatch):
+        device = _cuda()
+        import sparsetriton.nn.functional.conv.conv as conv_mod
+
+        calls = {"n": 0}
+        orig = conv_mod.build_out_coords
+
+        def counting(*args, **kwargs):
+            calls["n"] += 1
+            return orig(*args, **kwargs)
+
+        monkeypatch.setattr(conv_mod, "build_out_coords", counting)
+
+        sp = randn((16, 16, 16), batch_size=2, channels=4, nnz=50, device=device)
+        weight = torch.randn(27, 4, 8, device=device)
+
+        out1 = sparse_conv3d(sp, weight, kernel_size=3, stride=2, padding=1, submanifold=False)
+        out2 = sparse_conv3d(sp, weight, kernel_size=3, stride=2, padding=1, submanifold=False)
+
+        assert calls["n"] == 1, "second call must reuse the cached neighbor map"
+        assert torch.equal(out1.coords, out2.coords)
+        torch.testing.assert_close(out1.feats, out2.feats)
+
+    def test_transposed_hashtable_cached(self):
+        device = _cuda()
+        sp = randn((8, 8, 8), batch_size=1, channels=4, nnz=30, device=device)
+        weight = torch.randn(27, 4, 4, device=device)
+
+        from sparsetriton.config import set_conv_algo, get_conv_algo, ConvAlgo
+        old = get_conv_algo()
+        set_conv_algo(ConvAlgo.ImplicitHashFlyGEMM)
+        try:
+            sparse_conv3d(sp, weight, kernel_size=3, stride=2, padding=1,
+                          transposed=True, submanifold=False)
+            table_first = sp._cache.scaled_hashtables.get(2)
+            assert table_first is not None
+            sparse_conv3d(sp, weight, kernel_size=3, stride=2, padding=1,
+                          transposed=True, submanifold=False)
+            assert sp._cache.scaled_hashtables.get(2) is table_first
+        finally:
+            set_conv_algo(old)
