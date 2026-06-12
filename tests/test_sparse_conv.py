@@ -233,6 +233,125 @@ class TestOutputCoordDeterminism:
         assert all(isinstance(s, int) for s in new_shape)
 
 
+class TestNonCubicKernels:
+    """Per-axis kernel_size/stride/padding/dilation must match dense conv."""
+
+    def _set_algo(self, algo_name):
+        from sparsetriton.config import ConvAlgo, get_conv_algo, set_conv_algo
+        old = get_conv_algo()
+        set_conv_algo(getattr(ConvAlgo, algo_name))
+        return old, set_conv_algo
+
+    @pytest.mark.parametrize("algo_name", ["PrecomputedNeighborGEMM", "ImplicitHashFlyGEMM"])
+    @pytest.mark.parametrize(
+        "kernel_size, stride, padding, dilation",
+        [
+            ((3, 1, 1), (1, 1, 1), (1, 0, 0), (1, 1, 1)),
+            ((1, 3, 1), (1, 1, 1), (0, 1, 0), (1, 1, 1)),
+            ((3, 3, 1), (2, 2, 1), (1, 1, 0), (1, 1, 1)),
+            ((3, 3, 3), (2, 2, 1), (1, 1, 1), (1, 1, 1)),
+            ((5, 3, 1), (1, 2, 1), (2, 1, 0), (2, 1, 1)),
+        ],
+    )
+    def test_matches_dense(self, algo_name, kernel_size, stride, padding, dilation):
+        device = _cuda()
+        old, set_conv_algo = self._set_algo(algo_name)
+        try:
+            torch.manual_seed(0)
+            C_in, C_out = 8, 16
+            kx, ky, kz = kernel_size
+            sp = randn((10, 10, 10), batch_size=2, channels=C_in, nnz=80, device=device)
+            weight = torch.rand(kx * ky * kz, C_in, C_out, device=device)
+
+            st_out = sparse_conv3d(
+                sp, weight, kernel_size=kernel_size, stride=stride,
+                padding=padding, dilation=dilation, submanifold=False,
+            )
+
+            w_torch = weight.view(kx, ky, kz, C_in, C_out).permute(4, 3, 0, 1, 2).contiguous()
+            dense_in = sp.dense().permute(0, 4, 1, 2, 3).contiguous()
+            dense_out = F.conv3d(dense_in, w_torch, stride=stride, padding=padding, dilation=dilation)
+
+            torch_dense = dense_out.permute(0, 2, 3, 4, 1).contiguous()
+            torch.testing.assert_close(st_out.dense(), torch_dense, atol=1e-4, rtol=1e-4)
+        finally:
+            set_conv_algo(old)
+
+    def test_submanifold_non_cubic(self):
+        device = _cuda()
+        torch.manual_seed(1)
+        C_in, C_out = 4, 8
+        kernel_size = (1, 3, 1)
+        sp = randn((10, 10, 10), batch_size=1, channels=C_in, nnz=60, device=device)
+        weight = torch.rand(3, C_in, C_out, device=device)
+
+        st_out = sparse_conv3d(sp, weight, kernel_size=kernel_size, submanifold=True)
+        assert torch.equal(st_out.coords, sp.coords)
+
+        # Submanifold == masked dense conv with center padding per axis
+        w_torch = weight.view(1, 3, 1, C_in, C_out).permute(4, 3, 0, 1, 2).contiguous()
+        dense_in = sp.dense().permute(0, 4, 1, 2, 3).contiguous()
+        dense_out = F.conv3d(dense_in, w_torch, padding=(0, 1, 0)).permute(0, 2, 3, 4, 1)
+        c = sp.coords.long()
+        expected = dense_out[c[:, 0], c[:, 1], c[:, 2], c[:, 3]]
+        torch.testing.assert_close(st_out.feats, expected, atol=1e-4, rtol=1e-4)
+
+    def test_transposed_non_cubic_multibatch(self):
+        device = _cuda()
+        torch.manual_seed(2)
+        C_in, C_out = 4, 8
+        kernel_size, stride, padding = (1, 3, 3), (1, 2, 2), (0, 1, 1)
+        sp = randn((6, 6, 6), batch_size=2, channels=C_in, nnz=40, device=device)
+        weight = torch.rand(9, C_in, C_out, device=device) / 9
+
+        st_out = sparse_conv3d(
+            sp, weight, kernel_size=kernel_size, stride=stride,
+            padding=padding, submanifold=False, transposed=True,
+        )
+
+        w_torch = weight.view(1, 3, 3, C_in, C_out).permute(3, 4, 0, 1, 2).contiguous()
+        dense_in = sp.dense().permute(0, 4, 1, 2, 3).contiguous()
+        dense_out = F.conv_transpose3d(dense_in, w_torch, stride=stride, padding=padding)
+
+        torch_dense = dense_out.permute(0, 2, 3, 4, 1).contiguous()
+        torch.testing.assert_close(st_out.dense(), torch_dense, atol=1e-4, rtol=1e-4)
+
+    def test_non_cubic_backward(self):
+        device = _cuda()
+        torch.manual_seed(3)
+        C_in, C_out = 4, 8
+        kernel_size, stride, padding = (3, 3, 1), (2, 2, 1), (1, 1, 0)
+        kx, ky, kz = kernel_size
+
+        sp = randn((10, 10, 10), batch_size=1, channels=C_in, nnz=60, device=device)
+        feats = sp.F.detach().clone().requires_grad_(True)
+        sp.F = feats
+        weight = (torch.rand(kx * ky * kz, C_in, C_out, device=device) / 9).requires_grad_(True)
+
+        st_out = sparse_conv3d(
+            sp, weight, kernel_size=kernel_size, stride=stride,
+            padding=padding, submanifold=False,
+        )
+        st_out.feats.pow(2).sum().backward()
+
+        dense_in = sp.dense().detach().permute(0, 4, 1, 2, 3).requires_grad_(True)
+        w_torch = weight.detach().view(kx, ky, kz, C_in, C_out).permute(4, 3, 0, 1, 2).contiguous().requires_grad_(True)
+        dense_out = F.conv3d(dense_in, w_torch, stride=stride, padding=padding)
+        dense_out.pow(2).sum().backward()
+
+        c = sp.coords.long()
+        expected_feat_grad = dense_in.grad.permute(0, 2, 3, 4, 1)[c[:, 0], c[:, 1], c[:, 2], c[:, 3]]
+        torch.testing.assert_close(feats.grad, expected_feat_grad, atol=1e-3, rtol=1e-3)
+
+        expected_w_grad = w_torch.grad.permute(2, 3, 4, 1, 0).reshape(kx * ky * kz, C_in, C_out)
+        torch.testing.assert_close(weight.grad, expected_w_grad, atol=1e-3, rtol=1e-3)
+
+    def test_subm_conv_module_rejects_stride(self):
+        from sparsetriton.nn.modules import SubMConv3D
+        with pytest.raises(ValueError, match="stride=1"):
+            SubMConv3D(4, 8, kernel_size=3, stride=2)
+
+
 class TestNeighborCache:
     def test_cache_hit_skips_out_coords_rebuild(self, monkeypatch):
         device = _cuda()
@@ -268,11 +387,11 @@ class TestNeighborCache:
         try:
             sparse_conv3d(sp, weight, kernel_size=3, stride=2, padding=1,
                           transposed=True, submanifold=False)
-            table_first = sp._cache.scaled_hashtables.get(2)
+            table_first = sp._cache.scaled_hashtables.get((2, 2, 2))
             assert table_first is not None
             sparse_conv3d(sp, weight, kernel_size=3, stride=2, padding=1,
                           transposed=True, submanifold=False)
-            assert sp._cache.scaled_hashtables.get(2) is table_first
+            assert sp._cache.scaled_hashtables.get((2, 2, 2)) is table_first
         finally:
             set_conv_algo(old)
 

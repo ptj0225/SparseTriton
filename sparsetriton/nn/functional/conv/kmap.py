@@ -1,13 +1,15 @@
-from typing import Optional, Tuple
+from typing import Optional, Tuple, Union
 
 import torch
 import triton
 import triton.language as tl
 
-from sparsetriton.utils import mask_spatial_range
+from sparsetriton.utils import make_ntuple, mask_spatial_range
 from sparsetriton.utils.hash import flatten_coord, unflatten_coord
 
 __all__ = ["build_out_coords"]
+
+IntOrTuple = Union[int, Tuple[int, int, int]]
 
 
 @triton.autotune(
@@ -159,10 +161,10 @@ def _unique_sorted_coords(
 def _build_out_coords_normal(
     in_coords: torch.Tensor,
     spatial_shape: Tuple[int, int, int],
-    kernel_size: int,
-    stride: int,
-    dilation: int,
-    padding: int,
+    kernel_size: Tuple[int, int, int],
+    stride: Tuple[int, int, int],
+    dilation: Tuple[int, int, int],
+    padding: Tuple[int, int, int],
     submanifold: bool,
     chunk_size: Optional[int] = None
 ) -> Tuple[torch.Tensor, Tuple[int, int, int], torch.Tensor]:
@@ -171,10 +173,10 @@ def _build_out_coords_normal(
     Args:
         in_coords: Input coordinates
         spatial_shape: Input spatial shape
-        kernel_size: Kernel size (assumed cubic)
-        stride: Convolution stride
-        dilation: Convolution dilation
-        padding: Convolution padding
+        kernel_size: Per-axis kernel size
+        stride: Per-axis convolution stride
+        dilation: Per-axis convolution dilation
+        padding: Per-axis convolution padding
         submanifold: Whether to preserve input sparsity pattern
         chunk_size: Processing chunk size
 
@@ -185,9 +187,9 @@ def _build_out_coords_normal(
     device = in_coords.device
     N = in_coords.shape[0]
 
-    ks = torch.tensor([kernel_size] * 3, device=device)
-    dil = torch.tensor([dilation] * 3, device=device)
-    pad = torch.tensor([padding] * 3, device=device)
+    ks = torch.tensor(kernel_size, device=device)
+    dil = torch.tensor(dilation, device=device)
+    pad = torch.tensor(padding, device=device)
 
     # Generate base kernel offsets (dilation only)
     base_offsets = generate_base_offsets(ks, dil, device)
@@ -198,12 +200,16 @@ def _build_out_coords_normal(
 
     # Compute output spatial shape on the host (plain ints, no GPU sync)
     new_spatial_shape = tuple(
-        (int(s) - (kernel_size - 1) * dilation + 2 * padding - 1) // stride + 1
-        for s in spatial_shape
+        (int(s) - (k - 1) * d + 2 * p - 1) // st + 1
+        for s, k, st, d, p in zip(spatial_shape, kernel_size, stride, dilation, padding)
     )
 
     # Submanifold: return input coords as output
-    if submanifold and stride == 1 and ((kernel_size - 1) * dilation) // 2 == padding:
+    if (
+        submanifold
+        and all(st == 1 for st in stride)
+        and all(((k - 1) * d) // 2 == p for k, d, p in zip(kernel_size, dilation, padding))
+    ):
         return in_coords, tuple(int(s) for s in spatial_shape), kernel_offsets
 
     expand_offsets = target_offsets
@@ -231,10 +237,11 @@ def _build_out_coords_normal(
         )
 
         # Apply stride filtering
-        if stride > 1:
-            mask_st = torch.all(chunk_out[:, 1:] % stride == 0, dim=1)
+        if any(st > 1 for st in stride):
+            stride_t = torch.tensor(stride, device=device, dtype=chunk_out.dtype)
+            mask_st = torch.all(chunk_out[:, 1:] % stride_t == 0, dim=1)
             chunk_out = chunk_out[mask_st]
-            chunk_out[:, 1:] //= stride
+            chunk_out[:, 1:] //= stride_t
 
         # Spatial range filtering
         mask_range = mask_spatial_range(
@@ -258,10 +265,10 @@ def _build_out_coords_normal(
 def _build_out_coords_transposed(
     in_coords: torch.Tensor,
     spatial_shape: Tuple[int, int, int],
-    kernel_size: int,
-    stride: int,
-    dilation: int,
-    padding: int,
+    kernel_size: Tuple[int, int, int],
+    stride: Tuple[int, int, int],
+    dilation: Tuple[int, int, int],
+    padding: Tuple[int, int, int],
     submanifold: bool,
     chunk_size: Optional[int] = None
 ) -> Tuple[torch.Tensor, Tuple[int, int, int], torch.Tensor]:
@@ -270,10 +277,10 @@ def _build_out_coords_transposed(
     Args:
         in_coords: Input coordinates
         spatial_shape: Input spatial shape
-        kernel_size: Kernel size (assumed cubic)
-        stride: Upsampling stride
-        dilation: Convolution dilation
-        padding: Convolution padding
+        kernel_size: Per-axis kernel size
+        stride: Per-axis upsampling stride
+        dilation: Per-axis convolution dilation
+        padding: Per-axis convolution padding
         submanifold: Whether to preserve input sparsity pattern
         chunk_size: Processing chunk size
 
@@ -284,9 +291,9 @@ def _build_out_coords_transposed(
     device = in_coords.device
     N = in_coords.shape[0]
 
-    ks = torch.tensor([kernel_size] * 3, device=device)
-    dil = torch.tensor([dilation] * 3, device=device)
-    pad = torch.tensor([padding] * 3, device=device)
+    ks = torch.tensor(kernel_size, device=device)
+    dil = torch.tensor(dilation, device=device)
+    pad = torch.tensor(padding, device=device)
 
     # Generate base kernel offsets (dilation only)
     base_offsets = generate_base_offsets(ks, dil, device)
@@ -297,12 +304,16 @@ def _build_out_coords_transposed(
 
     # Compute output spatial shape on the host (plain ints, no GPU sync)
     new_spatial_shape = tuple(
-        (int(s) - 1) * stride + (kernel_size - 1) * dilation - 2 * padding + 1
-        for s in spatial_shape
+        (int(s) - 1) * st + (k - 1) * d - 2 * p + 1
+        for s, k, st, d, p in zip(spatial_shape, kernel_size, stride, dilation, padding)
     )
 
     # Submanifold: return input coords as output
-    if submanifold and stride == 1 and ((kernel_size - 1) * dilation) // 2 == padding:
+    if (
+        submanifold
+        and all(st == 1 for st in stride)
+        and all(((k - 1) * d) // 2 == p for k, d, p in zip(kernel_size, dilation, padding))
+    ):
         return in_coords, tuple(int(s) for s in spatial_shape), kernel_offsets
 
     expand_offsets = target_offsets
@@ -315,12 +326,14 @@ def _build_out_coords_transposed(
         curr_offsets = expand_offsets[i:i + chunk_size]
         curr_K = curr_offsets.shape[0]
 
-        # Expand coordinates (stride is applied to input positions)
+        # Expand coordinates (stride is applied to input positions; the
+        # batch column keeps scale 1)
+        stride_scale = torch.tensor((1, *stride), device=device, dtype=in_coords.dtype)
         chunk_out = torch.empty((N * curr_K, 4), dtype=in_coords.dtype, device=device)
         grid = lambda meta: (triton.cdiv(N * curr_K, meta['BLOCK_SIZE']), )
 
         expand_coords_kernel[grid](
-            in_coords * stride,
+            in_coords * stride_scale,
             curr_offsets, chunk_out,
             N, curr_K,
             triton.next_power_of_2(N),
@@ -351,10 +364,10 @@ def _build_out_coords_transposed(
 def build_out_coords(
     in_coords: torch.Tensor,
     spatial_shape: Tuple[int, int, int],
-    kernel_size: int,
-    stride: int = 1,
-    dilation: int = 1,
-    padding: int = 1,
+    kernel_size: IntOrTuple,
+    stride: IntOrTuple = 1,
+    dilation: IntOrTuple = 1,
+    padding: IntOrTuple = 1,
     transposed: bool = False,
     submanifold: bool = True,
     chunk_size: Optional[int] = None
@@ -370,10 +383,10 @@ def build_out_coords(
     Args:
         in_coords: Input coordinates tensor
         spatial_shape: Input spatial shape
-        kernel_size: Size of convolution kernel (assumed cubic)
-        stride: Convolution stride
-        dilation: Convolution dilation
-        padding: Convolution padding
+        kernel_size: Size of convolution kernel (int or per-axis tuple)
+        stride: Convolution stride (int or per-axis tuple)
+        dilation: Convolution dilation (int or per-axis tuple)
+        padding: Convolution padding (int or per-axis tuple)
         transposed: Whether to use transposed convolution
         submanifold: Whether to preserve input sparsity pattern
         chunk_size: Processing chunk size
@@ -391,6 +404,11 @@ def build_out_coords(
         >>> out_coords.shape[1]
         4
     """
+    kernel_size = make_ntuple(kernel_size, 3)
+    stride = make_ntuple(stride, 3)
+    dilation = make_ntuple(dilation, 3)
+    padding = make_ntuple(padding, 3)
+
     if transposed:
         return _build_out_coords_transposed(
             in_coords, spatial_shape, kernel_size, stride, dilation, padding,

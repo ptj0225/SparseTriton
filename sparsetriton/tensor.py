@@ -34,8 +34,9 @@ class TensorCache:
     Attributes:
         kmaps: Dictionary storing kernel mapping tensors
         hashtable: Cached hash table for coordinate lookups
-        scaled_hashtables: Hash tables keyed by stride for transposed
-                          convolutions (coordinates pre-multiplied by stride)
+        scaled_hashtables: Hash tables keyed by per-axis stride tuple for
+                          transposed convolutions (coordinates pre-multiplied
+                          by stride)
         neighbor_indices: Dictionary storing precomputed neighbor indices
                          Key: (kernel_size, stride, dilation, submanifold, transposed)
                          Value: (out_coords, neighbor_indices, new_spatial_shape)
@@ -52,7 +53,7 @@ class TensorCache:
         """Initialize an empty TensorCache."""
         self.kmaps: Dict[Tuple[Any, ...], Any] = {}
         self.hashtable: Optional[HashTable] = None
-        self.scaled_hashtables: Dict[int, HashTable] = {}
+        self.scaled_hashtables: Dict[Tuple[int, int, int], HashTable] = {}
         self.neighbor_indices: Dict[Tuple[Any, ...], Tuple[torch.Tensor, torch.Tensor, Tuple]] = {}
 
 

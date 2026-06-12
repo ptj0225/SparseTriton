@@ -229,3 +229,48 @@ class TestSparseDownsample:
     def test_init_avg(self):
         ds = SparseDownsample(scale_factor=2, mode="avg")
         assert ds.mode == "avg"
+
+
+class TestBlocks:
+    def test_conv_block_stride1_is_submanifold(self):
+        from sparsetriton.nn.modules.blocks import SparseConvBlock
+        block = SparseConvBlock(4, 8, kernel_size=3, stride=1)
+        assert isinstance(block[0], SubMConv3D)
+
+    def test_conv_block_stride2_is_regular_conv(self):
+        from sparsetriton.nn.modules.blocks import SparseConvBlock
+        block = SparseConvBlock(4, 8, kernel_size=3, stride=2)
+        assert isinstance(block[0], SparseConv3D)
+        assert block[0].padding == (1, 1, 1)
+
+    def test_res_block_rejects_stride(self):
+        from sparsetriton.nn.modules.blocks import SparseResBlock
+        with pytest.raises(ValueError, match="stride=1"):
+            SparseResBlock(4, 8, kernel_size=3, stride=2)
+
+    def test_res_block_forward_cuda(self):
+        device = _cuda()
+        from sparsetriton.nn.modules.blocks import SparseResBlock
+        sp = randn((16, 16, 16), batch_size=2, nnz=50, channels=4, device=device)
+        block = SparseResBlock(4, 8, kernel_size=3).to(device)
+        out = block(sp)
+        assert isinstance(out, SparseTensor)
+        assert out.feats.shape == (50, 8)
+        assert torch.equal(out.coords, sp.coords)
+
+
+class TestSparseResNet21D:
+    def test_forward_backward_cuda(self):
+        device = _cuda()
+        from sparsetriton.nn.backbones import SparseResNet21D
+        torch.manual_seed(0)
+        model = SparseResNet21D(in_channels=4).to(device)
+        sp = randn((32, 32, 32), batch_size=2, nnz=400, channels=4, device=device)
+        sp.F = sp.F.detach().requires_grad_(True)
+        outputs = model(sp)
+        assert len(outputs) == 5
+        # Stage 5 downsamples y only: x and z extents match stage 4.
+        s4, s5 = outputs[3].spatial_shape, outputs[4].spatial_shape
+        assert s5[0] == s4[0] and s5[2] == s4[2] and s5[1] < s4[1]
+        outputs[-1].feats.sum().backward()
+        assert sp.F.grad is not None

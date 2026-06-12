@@ -280,6 +280,12 @@ class SubMConv3D(SparseConv3DBase):
             >>> conv.subm
             True
         """
+        if make_ntuple(stride, 3) != (1, 1, 1):
+            raise ValueError(
+                f"SubMConv3D requires stride=1 (got {stride}); submanifold "
+                "convolution preserves the input sparsity pattern and cannot "
+                "downsample. Use SparseConv3D for strided convolution."
+            )
         super(SubMConv3D, self).__init__(
             in_channels=in_channels,
             out_channels=out_channels,
@@ -326,9 +332,7 @@ class SparseConvTransposed3D(SparseConv3DBase):
         stride: Union[int, Tuple[int, int, int]] = 1,
         padding: Union[int, Tuple[int, int, int]] = 0,
         dilation: Union[int, Tuple[int, int, int]] = 1,
-        subm: bool = True,
         bias: bool = True,
-        transposed: bool = False,
     ):
         """Initialize a transposed sparse 3D convolution layer.
 
@@ -339,9 +343,7 @@ class SparseConvTransposed3D(SparseConv3DBase):
             stride: Stride for upsampling (int or tuple of 3)
             padding: Zero-padding added to all sides (int or tuple of 3)
             dilation: Spacing between kernel elements (int or tuple of 3)
-            subm: Not used in this implementation (kept for API compatibility)
             bias: Whether to include a bias term
-            transposed: Always True for this class
 
         Example:
             >>> from sparsetriton.nn.modules import SparseConvTransposed3D

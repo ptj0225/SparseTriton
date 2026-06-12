@@ -73,7 +73,7 @@ def implicit_gemm_hash_on_fly_fwd_kernel(
     hash_table_keys_ptr, hash_table_vals_ptr,
     table_size,
     N, C_in, C_out,
-    lookup_stride,
+    lookup_stride_x, lookup_stride_y, lookup_stride_z,
     spatial_shape_x, spatial_shape_y, spatial_shape_z,
     BLOCK_SIZE_N: tl.constexpr, BLOCK_SIZE_C_OUT: tl.constexpr,
     BLOCK_SIZE_C_IN: tl.constexpr, K_VOL: tl.constexpr,
@@ -109,9 +109,9 @@ def implicit_gemm_hash_on_fly_fwd_kernel(
         dx = tl.load(k_offsets_ptr + k * 3 )
         dy = tl.load(k_offsets_ptr + k * 3 + 1)
         dz = tl.load(k_offsets_ptr + k * 3 + 2)
-        curr_x = x * lookup_stride - dx  # (BLOCK_SIZE_N,)
-        curr_y = y * lookup_stride - dy  # (BLOCK_SIZE_N,)
-        curr_z = z * lookup_stride - dz  # (BLOCK_SIZE_N,)
+        curr_x = x * lookup_stride_x - dx  # (BLOCK_SIZE_N,)
+        curr_y = y * lookup_stride_y - dy  # (BLOCK_SIZE_N,)
+        curr_z = z * lookup_stride_z - dz  # (BLOCK_SIZE_N,)
         hashes = hash_coords_kernel(b, curr_x, curr_y, curr_z)  # (BLOCK_SIZE_N,)
         keys = flatten_coords_kernel(b, curr_x, curr_y, curr_z)  # (BLOCK_SIZE_N,)
         in_indices = query_hash_table_impl(
@@ -162,7 +162,7 @@ def implicit_gemm_bwd_feat_kernel(
     hash_table_keys_ptr, hash_table_vals_ptr,
     table_size,
     N, C_in, C_out,
-    lookup_stride,
+    lookup_stride_x, lookup_stride_y, lookup_stride_z,
     spatial_shape_x, spatial_shape_y, spatial_shape_z,
     BLOCK_SIZE_N: tl.constexpr, BLOCK_SIZE_C_IN: tl.constexpr,
     BLOCK_SIZE_C_OUT: tl.constexpr, K_VOL: tl.constexpr,
@@ -200,9 +200,9 @@ def implicit_gemm_bwd_feat_kernel(
         dy = tl.load(k_offsets_ptr + k * 3 + 1)
         dz = tl.load(k_offsets_ptr + k * 3 + 2)
 
-        curr_x = x * lookup_stride - dx  # (BLOCK_SIZE_N,)
-        curr_y = y * lookup_stride - dy  # (BLOCK_SIZE_N,)
-        curr_z = z * lookup_stride - dz  # (BLOCK_SIZE_N,)
+        curr_x = x * lookup_stride_x - dx  # (BLOCK_SIZE_N,)
+        curr_y = y * lookup_stride_y - dy  # (BLOCK_SIZE_N,)
+        curr_z = z * lookup_stride_z - dz  # (BLOCK_SIZE_N,)
 
         hashes = hash_coords_kernel(b, curr_x, curr_y, curr_z)  # (BLOCK_SIZE_N,)
         keys = flatten_coords_kernel(b, curr_x, curr_y, curr_z)  # (BLOCK_SIZE_N,)
@@ -250,7 +250,7 @@ def implicit_gemm_bwd_weight_kernel(
     hash_table_keys_ptr, hash_table_vals_ptr,
     table_size,
     N, C_in, C_out,
-    lookup_stride,
+    lookup_stride_x, lookup_stride_y, lookup_stride_z,
     spatial_shape_x, spatial_shape_y, spatial_shape_z,
     BLOCK_SIZE_N: tl.constexpr, BLOCK_SIZE_C_IN: tl.constexpr,
     BLOCK_SIZE_C_OUT: tl.constexpr, K_VOL: tl.constexpr,
@@ -295,9 +295,9 @@ def implicit_gemm_bwd_weight_kernel(
     y = tl.load(coords_ptr + off_n * 4 + 2, mask=mask_n, other=0)  # (BLOCK_SIZE_N,)
     z = tl.load(coords_ptr + off_n * 4 + 3, mask=mask_n, other=0)  # (BLOCK_SIZE_N,)
 
-    curr_x = x * lookup_stride - dx  # (BLOCK_SIZE_N,)
-    curr_y = y * lookup_stride - dy  # (BLOCK_SIZE_N,)
-    curr_z = z * lookup_stride - dz  # (BLOCK_SIZE_N,)
+    curr_x = x * lookup_stride_x - dx  # (BLOCK_SIZE_N,)
+    curr_y = y * lookup_stride_y - dy  # (BLOCK_SIZE_N,)
+    curr_z = z * lookup_stride_z - dz  # (BLOCK_SIZE_N,)
 
     hashes = hash_coords_kernel(b, curr_x, curr_y, curr_z)  # (BLOCK_SIZE_N,)
     keys = flatten_coords_kernel(b, curr_x, curr_y, curr_z)  # (BLOCK_SIZE_N,)
@@ -340,6 +340,7 @@ class ConvHashOnTheFlyImplicitGEMM(torch.autograd.Function):
             hash_table_keys: 해시 테이블 키
             hash_table_vals: 해시 테이블 값
             spatial_shape: (3,) 입력 공간 크기 (X, Y, Z)
+            lookup_stride: (3,) 축별 lookup stride (sx, sy, sz)
         """
         # 입력 검증 및 차원 확인
         N_in, C_in = features.shape
@@ -373,7 +374,9 @@ class ConvHashOnTheFlyImplicitGEMM(torch.autograd.Function):
             N=N_out,
             C_in=C_in,
             C_out=C_out,
-            lookup_stride=lookup_stride,
+            lookup_stride_x=lookup_stride[0],
+            lookup_stride_y=lookup_stride[1],
+            lookup_stride_z=lookup_stride[2],
             spatial_shape_x=spatial_shape[0],
             spatial_shape_y=spatial_shape[1],
             spatial_shape_z=spatial_shape[2],
@@ -424,7 +427,9 @@ class ConvHashOnTheFlyImplicitGEMM(torch.autograd.Function):
             hash_table_vals_ptr=hash_table_vals,
             table_size=len(hash_table_keys),
             N=N_out, C_in=C_in, C_out=C_out,
-            lookup_stride=ctx.lookup_stride,
+            lookup_stride_x=ctx.lookup_stride[0],
+            lookup_stride_y=ctx.lookup_stride[1],
+            lookup_stride_z=ctx.lookup_stride[2],
             spatial_shape_x=ctx.spatial_shape[0],
             spatial_shape_y=ctx.spatial_shape[1],
             spatial_shape_z=ctx.spatial_shape[2],
@@ -448,7 +453,9 @@ class ConvHashOnTheFlyImplicitGEMM(torch.autograd.Function):
             hash_table_vals_ptr=hash_table_vals,
             table_size=len(hash_table_keys),
             N=N_out, C_in=C_in, C_out=C_out,
-            lookup_stride=ctx.lookup_stride,
+            lookup_stride_x=ctx.lookup_stride[0],
+            lookup_stride_y=ctx.lookup_stride[1],
+            lookup_stride_z=ctx.lookup_stride[2],
             spatial_shape_x=ctx.spatial_shape[0],
             spatial_shape_y=ctx.spatial_shape[1],
             spatial_shape_z=ctx.spatial_shape[2],

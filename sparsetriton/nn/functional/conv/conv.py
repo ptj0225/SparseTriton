@@ -4,6 +4,7 @@ import torch
 
 from sparsetriton import SparseTensor
 from sparsetriton.config import ConvAlgo, get_conv_algo, get_h_table_f
+from sparsetriton.utils import make_ntuple
 from sparsetriton.utils.hash import HashTable
 from sparsetriton.utils.utils import require_gpu
 
@@ -17,9 +18,7 @@ def compute_neighbor_indices(
     out_coords: torch.Tensor,
     kernel_offsets: torch.Tensor,
     spatial_shape: Tuple[int, int, int],
-    stride: int,
-    padding: int = 0,
-    dilation: int = 1,
+    stride: Tuple[int, int, int],
 ) -> torch.Tensor:
     """Compute neighbor indices for each output coordinate.
 
@@ -30,9 +29,7 @@ def compute_neighbor_indices(
         out_coords: (N_out, 4) output coordinates [batch, x, y, z]
         kernel_offsets: (K, 3) kernel offsets (already includes padding/dilation transform)
         spatial_shape: (X, Y, Z) spatial dimensions
-        stride: Convolution stride
-        padding: Convolution padding (unused - already in kernel_offsets)
-        dilation: Convolution dilation (unused - already in kernel_offsets)
+        stride: Per-axis convolution stride
 
     Returns:
         neighbor_indices: (N_out, K) tensor of input indices (-1 if not found)
@@ -50,9 +47,9 @@ def compute_neighbor_indices(
     # Compute neighbor coords: input_coord = output_coord * stride - kernel_offset
     # (matches ImplicitHashFlyGEMM: curr_x = x * lookup_stride - dx)
     neighbor_coords = out_coords_expanded.clone()
-    neighbor_coords[:, :, 1] = out_coords_expanded[:, :, 1] * stride - kernel_offsets_expanded[:, :, 0]
-    neighbor_coords[:, :, 2] = out_coords_expanded[:, :, 2] * stride - kernel_offsets_expanded[:, :, 1]
-    neighbor_coords[:, :, 3] = out_coords_expanded[:, :, 3] * stride - kernel_offsets_expanded[:, :, 2]
+    neighbor_coords[:, :, 1] = out_coords_expanded[:, :, 1] * stride[0] - kernel_offsets_expanded[:, :, 0]
+    neighbor_coords[:, :, 2] = out_coords_expanded[:, :, 2] * stride[1] - kernel_offsets_expanded[:, :, 1]
+    neighbor_coords[:, :, 3] = out_coords_expanded[:, :, 3] * stride[2] - kernel_offsets_expanded[:, :, 2]
 
     # Check bounds
     valid = (
@@ -103,42 +100,24 @@ def sparse_conv3d(
         submanifold (bool, optional): If True, performs a submanifold sparse convolution. Defaults to True.
     """
     require_gpu(tensor.F, "sparse_conv3d")
-    if isinstance(kernel_size, tuple):
-        # Assuming cubic kernel for now, as build_out_coords takes an int
-        assert kernel_size[0] == kernel_size[1] == kernel_size[2], "Only cubic kernels supported for now"
-        k_size = kernel_size[0]
-    else:
-        k_size = kernel_size
-
-    if isinstance(stride, tuple):
-        assert stride[0] == stride[1] == stride[2], "Only uniform stride supported for now"
-        s = stride[0]
-    else:
-        s = stride
-
-    if isinstance(dilation, tuple):
-        assert dilation[0] == dilation[1] == dilation[2], "Only uniform dilation supported for now"
-        d = dilation[0]
-    else:
-        d = dilation
+    k_size = make_ntuple(kernel_size, 3)
+    s = make_ntuple(stride, 3)
+    d = make_ntuple(dilation, 3)
 
     if submanifold:
-        padding = ((k_size - 1) * d) // 2
-
-    if isinstance(padding, tuple):
-        assert padding[0] == padding[1] == padding[2], "Only uniform padding supported for now"
-        p = padding[0]
+        p = tuple(((k - 1) * di) // 2 for k, di in zip(k_size, d))
     else:
-        p = padding
+        p = make_ntuple(padding, 3)
 
     if submanifold:
         assert not transposed, "Submanifold convolution does not support transposed=True"
 
     device = tensor.F.device
     K, C_in, C_out = weight.shape
+    k_vol = k_size[0] * k_size[1] * k_size[2]
 
     assert C_in == tensor.F.shape[1], f"Input channels in weight({C_in}) and tensor({tensor.F.shape[1]}) must match"
-    assert K == k_size**3, f"Kernel size in weight({K}) and argument({k_size**3}) must match"
+    assert K == k_vol, f"Kernel size in weight({K}) and argument({k_vol}) must match"
 
     algo = get_conv_algo()
     cache_key = (k_size, s, p, d, submanifold, transposed)
@@ -158,12 +137,13 @@ def sparse_conv3d(
         )
         return _finalize_conv_output(tensor, out_feats, out_coords, new_spatial_shape, bias, submanifold)
 
-    if transposed and s > 1:
+    upsampled = transposed and any(st > 1 for st in s)
+    if upsampled:
         in_hash_table = tensor._cache.scaled_hashtables.get(s)
         if in_hash_table is None:
             in_hash_table = HashTable(int(tensor.C.shape[0] * get_h_table_f()), device=device)
             key_coords = tensor.C.clone()
-            key_coords[:, 1:] *= s
+            key_coords[:, 1:] *= torch.tensor(s, device=device, dtype=key_coords.dtype)
             in_hash_table.insert(key_coords)
             tensor._cache.scaled_hashtables[s] = in_hash_table
     else:
@@ -193,14 +173,14 @@ def sparse_conv3d(
         )
 
     if algo == ConvAlgo.PrecomputedNeighborGEMM:
-        if transposed and s > 1:
-            spatial_shape_for_lookup = tuple(x * s for x in tensor.spatial_shape)
+        if upsampled:
+            spatial_shape_for_lookup = tuple(x * st for x, st in zip(tensor.spatial_shape, s))
         else:
             spatial_shape_for_lookup = tensor.spatial_shape
 
         neighbor_indices = compute_neighbor_indices(
             in_hash_table, out_coords, kernel_offsets, spatial_shape_for_lookup,
-            s if not transposed else 1, p, d
+            s if not transposed else (1, 1, 1),
         )
 
         # Cache for future use
@@ -213,8 +193,8 @@ def sparse_conv3d(
         )
     elif algo == ConvAlgo.ImplicitHashFlyGEMM:
         if transposed:
-            if s > 1:
-                spatial_shape = list(map(lambda x: x * s, tensor.spatial_shape))
+            if upsampled:
+                spatial_shape = tuple(x * st for x, st in zip(tensor.spatial_shape, s))
             else:
                 spatial_shape = tensor.spatial_shape
 
@@ -226,7 +206,7 @@ def sparse_conv3d(
                 in_hash_table.table_keys,
                 in_hash_table.table_values,
                 spatial_shape,
-                1,
+                (1, 1, 1),
             )
         else:
             out_feats = ConvHashOnTheFlyImplicitGEMM.apply(
