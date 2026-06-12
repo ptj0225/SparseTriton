@@ -68,3 +68,12 @@ def require_gpu(tensor: torch.Tensor, op_name: str) -> None:
             f"GPU (CUDA/ROCm) device, but got a CPU tensor. "
             f"Move the input to a GPU first, e.g. tensor.to('cuda')."
         )
+
+
+def allow_tf32() -> bool:
+    """Whether conv GEMM kernels may use TF32 for fp32 inputs.
+
+    Follows ``torch.backends.cudnn.allow_tf32`` (the switch governing cuDNN
+    convolutions, which sparse conv replaces). ROCm has no TF32 path.
+    """
+    return torch.version.hip is None and torch.backends.cudnn.allow_tf32

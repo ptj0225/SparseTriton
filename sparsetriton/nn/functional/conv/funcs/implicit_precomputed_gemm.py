@@ -8,6 +8,8 @@ import torch
 import triton
 import triton.language as tl
 
+from sparsetriton.utils.utils import allow_tf32
+
 _ROCM_MODE = torch.version.hip is not None
 
 _FWD_CONFIGS = [
@@ -69,7 +71,7 @@ _BWD_WEIGHT_CONFIGS = [
 def precomputed_fwd_kernel(
     features_ptr, weights_ptr, out_ptr,
     neighbor_indices_ptr,  # (N_out, K_vol) - precomputed neighbor indices
-    N_out, C_in, C_out, K_VOL: tl.constexpr,
+    N_out, C_in, C_out, K_VOL: tl.constexpr, ALLOW_TF32: tl.constexpr,
     BLOCK_SIZE_N: tl.constexpr, BLOCK_SIZE_C_OUT: tl.constexpr, BLOCK_SIZE_C_IN: tl.constexpr,
 ):
     """Forward kernel using pre-computed neighbor indices.
@@ -120,7 +122,7 @@ def precomputed_fwd_kernel(
                 other=0.0
             )
 
-            acc = tl.dot(f_tile, w_tile, acc=acc)
+            acc = tl.dot(f_tile, w_tile, acc=acc, input_precision="tf32" if ALLOW_TF32 else "ieee")
 
     out_off = off_n[:, None] * C_out + off_cout[None, :]
     tl.store(out_ptr + out_off, acc.to(out_ptr.dtype.element_ty), mask=mask_n[:, None] & mask_cout[None, :])
@@ -135,7 +137,7 @@ def precomputed_fwd_kernel(
 def precomputed_bwd_feat_kernel(
     d_out_ptr, weights_ptr, d_features_ptr,
     neighbor_indices_ptr,
-    N_out, C_in, C_out, K_VOL: tl.constexpr,
+    N_out, C_in, C_out, K_VOL: tl.constexpr, ALLOW_TF32: tl.constexpr,
     BLOCK_SIZE_N: tl.constexpr, BLOCK_SIZE_C_IN: tl.constexpr, BLOCK_SIZE_C_OUT: tl.constexpr,
 ):
     """Backward kernel for features using pre-computed neighbor indices."""
@@ -169,7 +171,7 @@ def precomputed_bwd_feat_kernel(
                 mask=mask_cin[:, None] & mask_cout[None, :],
                 other=0.0
             )
-            acc = tl.dot(do_tile, tl.trans(w_tile), acc=acc)
+            acc = tl.dot(do_tile, tl.trans(w_tile), acc=acc, input_precision="tf32" if ALLOW_TF32 else "ieee")
 
         # Scatter gradients using atomic add
         neighbor_idx_safe = tl.where(valid_mask, neighbor_idx, 0)
@@ -186,7 +188,7 @@ def precomputed_bwd_feat_kernel(
 def precomputed_bwd_weight_kernel(
     features_ptr, d_out_ptr, d_weights_ptr,
     neighbor_indices_ptr,
-    N_out, C_in, C_out, K_VOL: tl.constexpr,
+    N_out, C_in, C_out, K_VOL: tl.constexpr, ALLOW_TF32: tl.constexpr,
     BLOCK_SIZE_N: tl.constexpr, BLOCK_SIZE_C_IN: tl.constexpr, BLOCK_SIZE_C_OUT: tl.constexpr,
 ):
     """Backward kernel for weights using pre-computed neighbor indices."""
@@ -224,7 +226,7 @@ def precomputed_bwd_weight_kernel(
         other=0.0
     )
 
-    acc = tl.dot(tl.trans(f_tile), do_tile)
+    acc = tl.dot(tl.trans(f_tile), do_tile, input_precision="tf32" if ALLOW_TF32 else "ieee")
 
     w_offset = (pid_k * C_in * C_out) + (off_cin[:, None] * C_out + off_cout[None, :])
     tl.atomic_add(d_weights_ptr + w_offset, acc.to(d_weights_ptr.dtype.element_ty), mask=mask_cin[:, None] & mask_cout[None, :])
@@ -265,6 +267,7 @@ class ConvPrecomputedNeighborGEMM(torch.autograd.Function):
             C_in=C_in,
             C_out=C_out,
             K_VOL=K,
+            ALLOW_TF32=allow_tf32(),
         )
 
         ctx.save_for_backward(features, weights, neighbor_indices)
@@ -308,6 +311,7 @@ class ConvPrecomputedNeighborGEMM(torch.autograd.Function):
                 C_in=C_in,
                 C_out=C_out,
                 K_VOL=K,
+            ALLOW_TF32=allow_tf32(),
             )
             grad_input = grad_input.to(features.dtype)
 
@@ -327,6 +331,7 @@ class ConvPrecomputedNeighborGEMM(torch.autograd.Function):
                 C_in=C_in,
                 C_out=C_out,
                 K_VOL=K,
+            ALLOW_TF32=allow_tf32(),
             )
             grad_weights = grad_weights.to(weights.dtype)
 

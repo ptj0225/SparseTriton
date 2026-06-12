@@ -3,6 +3,7 @@ import triton
 import triton.language as tl
 
 from sparsetriton.utils.hash import flatten_coords_kernel, hash_coords_kernel, query_hash_table_impl
+from sparsetriton.utils.utils import allow_tf32
 
 _ROCM_MODE = torch.version.hip is not None
 
@@ -77,6 +78,7 @@ def implicit_gemm_hash_on_fly_fwd_kernel(
     spatial_shape_x, spatial_shape_y, spatial_shape_z,
     BLOCK_SIZE_N: tl.constexpr, BLOCK_SIZE_C_OUT: tl.constexpr,
     BLOCK_SIZE_C_IN: tl.constexpr, K_VOL: tl.constexpr,
+    ALLOW_TF32: tl.constexpr = True,
     max_probe_step: tl.constexpr = 128
 ):
     """
@@ -143,7 +145,7 @@ def implicit_gemm_hash_on_fly_fwd_kernel(
                 other=0.0
             )  # (BLOCK_SIZE_C_IN, BLOCK_SIZE_C_OUT)
 
-            acc = tl.dot(f_tile, w_tile, acc=acc)
+            acc = tl.dot(f_tile, w_tile, acc=acc, input_precision="tf32" if ALLOW_TF32 else "ieee")
 
     out_off = off_n[:, None] * C_out + off_cout[None, :]  # (BLOCK_SIZE_N, BLOCK_SIZE_C_OUT)
     tl.store(out_ptr + out_off, acc.to(out_ptr.dtype.element_ty), mask=mask_n[:, None] & mask_cout[None, :])
@@ -166,6 +168,7 @@ def implicit_gemm_bwd_feat_kernel(
     spatial_shape_x, spatial_shape_y, spatial_shape_z,
     BLOCK_SIZE_N: tl.constexpr, BLOCK_SIZE_C_IN: tl.constexpr,
     BLOCK_SIZE_C_OUT: tl.constexpr, K_VOL: tl.constexpr,
+    ALLOW_TF32: tl.constexpr,
 ):
     """
     Sparse Convolution Backward Data Kernel (d_Input)
@@ -230,7 +233,7 @@ def implicit_gemm_bwd_feat_kernel(
                 mask=mask_cin[:, None] & mask_cout[None, :],
                 other=0.0
             )
-            acc = tl.dot(do_tile, tl.trans(w_tile), acc=acc)
+            acc = tl.dot(do_tile, tl.trans(w_tile), acc=acc, input_precision="tf32" if ALLOW_TF32 else "ieee")
 
         # Keep pointer math in-bounds for masked-out lanes on ROCm.
         in_indices_safe = tl.where(in_indices >= 0, in_indices, 0)
@@ -254,6 +257,7 @@ def implicit_gemm_bwd_weight_kernel(
     spatial_shape_x, spatial_shape_y, spatial_shape_z,
     BLOCK_SIZE_N: tl.constexpr, BLOCK_SIZE_C_IN: tl.constexpr,
     BLOCK_SIZE_C_OUT: tl.constexpr, K_VOL: tl.constexpr,
+    ALLOW_TF32: tl.constexpr,
 ):
     """
     Sparse Convolution Backward Weight Kernel (d_Weight)
@@ -323,7 +327,7 @@ def implicit_gemm_bwd_weight_kernel(
         other=0.0
     )  # (BLOCK_SIZE_N, BLOCK_SIZE_C_OUT)
 
-    acc = tl.dot(tl.trans(f_tile), do_tile)
+    acc = tl.dot(tl.trans(f_tile), do_tile, input_precision="tf32" if ALLOW_TF32 else "ieee")
 
     w_offset = (pid_k * C_in * C_out) + (off_cin[:, None] * C_out + off_cout[None, :])  # (BLOCK_SIZE_C_IN, BLOCK_SIZE_C_OUT)
     tl.atomic_add(d_weights_ptr + w_offset, acc.to(d_weights_ptr.dtype.element_ty), mask=mask_cin[:, None] & mask_cout[None, :])
@@ -381,6 +385,7 @@ class ConvHashOnTheFlyImplicitGEMM(torch.autograd.Function):
             spatial_shape_y=spatial_shape[1],
             spatial_shape_z=spatial_shape[2],
             K_VOL=K,
+            ALLOW_TF32=allow_tf32(),
         )
 
         ctx.save_for_backward(features, weights, coords, kernel_offsets, hash_table_keys, hash_table_vals)
@@ -436,6 +441,7 @@ class ConvHashOnTheFlyImplicitGEMM(torch.autograd.Function):
                 spatial_shape_y=ctx.spatial_shape[1],
                 spatial_shape_z=ctx.spatial_shape[2],
                 K_VOL=K,
+            ALLOW_TF32=allow_tf32(),
             )
             grad_input = grad_input.to(features.dtype)
 
@@ -463,6 +469,7 @@ class ConvHashOnTheFlyImplicitGEMM(torch.autograd.Function):
                 spatial_shape_y=ctx.spatial_shape[1],
                 spatial_shape_z=ctx.spatial_shape[2],
                 K_VOL=K,
+            ALLOW_TF32=allow_tf32(),
             )
             grad_weights = grad_weights.to(weights.dtype)
 
