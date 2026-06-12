@@ -274,3 +274,37 @@ class TestNeighborCache:
             assert sp._cache.scaled_hashtables.get(2) is table_first
         finally:
             set_conv_algo(old)
+
+
+class TestFp16GradAccumulation:
+    """fp16 gradients must be accumulated in fp32 and stay close to the fp32 path."""
+
+    @pytest.mark.parametrize("algo_name", ["PrecomputedNeighborGEMM", "ImplicitHashFlyGEMM"])
+    def test_fp16_grads_match_fp32_path(self, algo_name):
+        device = _cuda()
+        from sparsetriton.config import set_conv_algo, get_conv_algo, ConvAlgo
+
+        torch.manual_seed(0)
+        old = get_conv_algo()
+        set_conv_algo(getattr(ConvAlgo, algo_name))
+        try:
+            base = randn((32, 32, 32), batch_size=1, channels=16, nnz=4096, device=device)
+
+            feats32 = base.F.detach().clone().requires_grad_(True)
+            sp32 = SparseTensor(feats32, base.C.clone(), spatial_shape=(32, 32, 32), batch_size=1)
+            w32 = (torch.randn(27, 16, 16, device=device) / 27).requires_grad_(True)
+            out32 = sparse_conv3d(sp32, w32, kernel_size=3, stride=1, padding=1, submanifold=False)
+            out32.F.sum().backward()
+
+            feats16 = base.F.detach().half().requires_grad_(True)
+            sp16 = SparseTensor(feats16, base.C.clone(), spatial_shape=(32, 32, 32), batch_size=1)
+            w16 = w32.detach().half().requires_grad_(True)
+            out16 = sparse_conv3d(sp16, w16, kernel_size=3, stride=1, padding=1, submanifold=False)
+            out16.F.float().sum().backward()
+
+            assert w16.grad.dtype == torch.float16
+            assert feats16.grad.dtype == torch.float16
+            torch.testing.assert_close(w16.grad.float(), w32.grad, atol=2e-2, rtol=2e-2)
+            torch.testing.assert_close(feats16.grad.float(), feats32.grad, atol=2e-2, rtol=2e-2)
+        finally:
+            set_conv_algo(old)

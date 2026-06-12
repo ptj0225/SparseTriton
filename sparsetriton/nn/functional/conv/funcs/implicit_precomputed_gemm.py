@@ -174,7 +174,7 @@ def precomputed_bwd_feat_kernel(
         # Scatter gradients using atomic add
         neighbor_idx_safe = tl.where(valid_mask, neighbor_idx, 0)
         target_ptrs = d_features_ptr + neighbor_idx_safe[:, None] * C_in + off_cin[None, :]
-        tl.atomic_add(target_ptrs, acc.to(d_out_ptr.dtype.element_ty), mask=valid_mask[:, None] & mask_cin[None, :])
+        tl.atomic_add(target_ptrs, acc.to(d_features_ptr.dtype.element_ty), mask=valid_mask[:, None] & mask_cin[None, :])
 
 
 @triton.autotune(
@@ -285,9 +285,13 @@ class ConvPrecomputedNeighborGEMM(torch.autograd.Function):
         
         weights = weights.contiguous()
         grad_output = grad_output.contiguous()
-        
+
+        # Accumulate gradients in fp32: atomic_add in fp16/bf16 across many
+        # contributions loses precision badly (especially for d_weights).
+        acc_dtype = torch.float32 if features.dtype in (torch.float16, torch.bfloat16) else features.dtype
+
         # d_features
-        grad_input = torch.zeros_like(features).contiguous()
+        grad_input = torch.zeros(features.shape, dtype=acc_dtype, device=features.device)
         grid_feat = lambda META: (
             triton.cdiv(N_out, META['BLOCK_SIZE_N']),
             triton.cdiv(C_in, META['BLOCK_SIZE_C_IN'])
@@ -304,7 +308,7 @@ class ConvPrecomputedNeighborGEMM(torch.autograd.Function):
         )
         
         # d_weights
-        grad_weights = torch.zeros_like(weights).contiguous()
+        grad_weights = torch.zeros(weights.shape, dtype=acc_dtype, device=weights.device)
         grid_weight = lambda META: (
             triton.cdiv(N_out, META['BLOCK_SIZE_N']),
             K,
@@ -320,5 +324,5 @@ class ConvPrecomputedNeighborGEMM(torch.autograd.Function):
             C_out=C_out,
             K_VOL=K,
         )
-        
-        return grad_input, grad_weights, None
+
+        return grad_input.to(features.dtype), grad_weights.to(weights.dtype), None

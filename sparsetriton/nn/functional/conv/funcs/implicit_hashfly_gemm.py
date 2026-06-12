@@ -234,7 +234,7 @@ def implicit_gemm_bwd_feat_kernel(
         # Keep pointer math in-bounds for masked-out lanes on ROCm.
         in_indices_safe = tl.where(in_indices >= 0, in_indices, 0)
         target_ptrs = d_features_ptr + in_indices_safe[:, None] * C_in + off_cin[None, :]  # (BLOCK_SIZE_N, BLOCK_SIZE_C_IN)
-        tl.atomic_add(target_ptrs, acc.to(d_out_ptr.dtype.element_ty), mask=valid_mask[:, None] & mask_cin[None, :])
+        tl.atomic_add(target_ptrs, acc.to(d_features_ptr.dtype.element_ty), mask=valid_mask[:, None] & mask_cin[None, :])
     
 @triton.autotune(
     configs=_BWD_WEIGHT_CONFIGS,
@@ -305,8 +305,8 @@ def implicit_gemm_bwd_weight_kernel(
         table_size, off_n, N, BLOCK_SIZE_N
     )  # (BLOCK_SIZE_N,)
     
-    valid_mask = (in_indices != -1) & mask_n & (curr_x >= 0) & (curr_y >= 0) & (curr_z >= 0)
-    
+    valid_mask = (in_indices >= 0) & mask_n & (curr_x >= 0) & (curr_y >= 0) & (curr_z >= 0) & (curr_x < spatial_shape_x) & (curr_y < spatial_shape_y) & (curr_z < spatial_shape_z)
+
     # Clamp in_indices to avoid negative indexing
     in_indices_safe = tl.where(in_indices >= 0, in_indices, 0)
     
@@ -401,8 +401,13 @@ class ConvHashOnTheFlyImplicitGEMM(torch.autograd.Function):
         grad_output = grad_output.contiguous()
         hash_table_keys = hash_table_keys.contiguous()
         hash_table_vals = hash_table_vals.contiguous()
+
+        # Accumulate gradients in fp32: atomic_add in fp16/bf16 across many
+        # contributions loses precision badly (especially for d_weights).
+        acc_dtype = torch.float32 if features.dtype in (torch.float16, torch.bfloat16) else features.dtype
+
         # 1. d_features
-        grad_input = torch.zeros_like(features).contiguous()
+        grad_input = torch.zeros(features.shape, dtype=acc_dtype, device=features.device)
         
         grid_feat = lambda META: (
             triton.cdiv(N_out, META['BLOCK_SIZE_N']),
@@ -426,7 +431,7 @@ class ConvHashOnTheFlyImplicitGEMM(torch.autograd.Function):
         )
 
         # 2. d_weights
-        grad_weights = torch.zeros_like(weights).contiguous()
+        grad_weights = torch.zeros(weights.shape, dtype=acc_dtype, device=weights.device)
         grid_weight = lambda META: (
             triton.cdiv(N_out, META['BLOCK_SIZE_N']),
             K,
@@ -448,5 +453,9 @@ class ConvHashOnTheFlyImplicitGEMM(torch.autograd.Function):
             spatial_shape_z=ctx.spatial_shape[2],
             K_VOL=K,
         )
-        
-        return grad_input, grad_weights, None, None, None, None, None, None
+
+        return (
+            grad_input.to(features.dtype),
+            grad_weights.to(weights.dtype),
+            None, None, None, None, None, None,
+        )
