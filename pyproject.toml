@@ -38,8 +38,11 @@ build-backend = "poetry.core.masonry.api"
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 python_files = ["test_*.py"]
-addopts = "-v --tb=short"
+addopts = "-v --tb=short -m \"not slow\""
 doctest_optionflags = "NORMALIZE_WHITESPACE ELLIPSIS"
+markers = [
+    "slow: large-scale regression tests (GPU, minutes). Run with: pytest -m slow",
+]
 
 [tool.mypy]
 python_version = "3.9"
