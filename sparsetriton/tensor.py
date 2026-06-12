@@ -296,18 +296,19 @@ class SparseTensor:
     def dense(self) -> torch.Tensor:
         """Convert sparse tensor to dense tensor.
 
+        Requires a GPU (CUDA/ROCm) device; the conversion is implemented
+        with Triton kernels.
+
         Returns:
-            torch.Tensor: Dense tensor of shape (B, C, D, H, W)
+            torch.Tensor: Dense tensor of shape (B, D, H, W, C)
 
         Example:
             >>> import torch
             >>> from sparsetriton import SparseTensor
-            >>> feats = torch.tensor([[1.0], [2.0], [3.0]])
-            >>> coords = torch.tensor([[0, 0, 0, 0], [0, 0, 0, 1], [1, 0, 0, 0]])
-            >>> sp = SparseTensor(feats, coords)
-            >>> dense = sp.dense()
-            >>> dense.shape
-            torch.Size([2, 1, 1, 1, 2])
+            >>> feats = torch.tensor([[1.0], [2.0], [3.0]], device="cuda")  # doctest: +SKIP
+            >>> coords = torch.tensor([[0, 0, 0, 0], [0, 0, 0, 1], [1, 0, 0, 0]])  # doctest: +SKIP
+            >>> SparseTensor(feats, coords).dense().shape  # doctest: +SKIP
+            torch.Size([2, 1, 1, 2, 1])
         """
         return to_dense(self.feats, self.coords, self.spatial_shape)
 
@@ -354,25 +355,35 @@ class SparseTensor:
     def __add__(self, other: Union["SparseTensor", torch.Tensor]) -> "SparseTensor":
         """Element-wise addition of sparse tensors.
 
+        Both tensors must have identical coordinates in the same row order
+        (the typical residual-connection case). Coordinate merging is not
+        supported yet.
+
         Args:
-            other: Another SparseTensor or torch.Tensor
+            other: Another SparseTensor with identical coordinates
 
         Returns:
             SparseTensor: Sum of the tensors
 
         Raises:
+            ValueError: If the two tensors do not share identical coordinates
             NotImplementedError: If adding a dense tensor
 
         Example:
             >>> import torch
             >>> from sparsetriton import SparseTensor, randn
             >>> sp1 = randn((16, 16, 16), batch_size=2, nnz=10, channels=4, device="cpu")
-            >>> sp2 = randn((16, 16, 16), batch_size=2, nnz=10, channels=4, device="cpu")
+            >>> sp2 = sp1.replace(torch.randn_like(sp1.feats))
             >>> result = sp1 + sp2
         """
         if isinstance(other, SparseTensor):
-            # For now, assume both have the same coordinates (residual connection)
-            # In practice, we might need to merge coordinates
+            if not torch.equal(self.coords, other.coords):
+                raise ValueError(
+                    "SparseTensor addition requires both tensors to have identical "
+                    "coordinates in the same row order. Adding tensors with different "
+                    "coordinate sets (or orderings) would silently mix features of "
+                    "unrelated voxels."
+                )
             return self.replace(self.feats + other.feats)
         else:
             raise NotImplementedError("Addition with dense tensors not yet supported")

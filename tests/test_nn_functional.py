@@ -62,3 +62,30 @@ class TestSparseUpsample:
         out = sparse_upsample(sp, scale_factor=scale_factor)
         assert isinstance(out, SparseTensor)
         assert out.feats.shape[1] == 4
+
+
+class TestCpuGuard:
+    """Triton-backed entry points must reject CPU tensors with a clear error."""
+
+    def test_sparse_pooling_cpu_raises(self):
+        sp = randn((8, 8, 8), batch_size=1, nnz=10, channels=4, device="cpu")
+        with pytest.raises(RuntimeError, match="GPU"):
+            sparse_pooling(sp, kernel_size=2, padding=0, stride=2, mode="max")
+
+    def test_sparse_upsample_cpu_raises(self):
+        sp = randn((8, 8, 8), batch_size=1, nnz=10, channels=4, device="cpu")
+        with pytest.raises(RuntimeError, match="GPU"):
+            sparse_upsample(sp, scale_factor=2)
+
+    def test_sparse_conv_cpu_raises(self):
+        from sparsetriton.nn.functional import sparse_conv3d
+
+        sp = randn((8, 8, 8), batch_size=1, nnz=10, channels=4, device="cpu")
+        weight = torch.randn(27, 4, 8)
+        with pytest.raises(RuntimeError, match="GPU"):
+            sparse_conv3d(sp, weight, kernel_size=3, submanifold=True)
+
+    def test_to_dense_cpu_raises(self):
+        sp = randn((8, 8, 8), batch_size=1, nnz=10, channels=4, device="cpu")
+        with pytest.raises(RuntimeError, match="GPU"):
+            sp.dense()

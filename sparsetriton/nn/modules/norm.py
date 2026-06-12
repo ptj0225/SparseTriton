@@ -86,8 +86,8 @@ class SparseBatchNorm(nn.Module):
     def reset_parameters(self):
         self.reset_running_stats()
         if self.affine:
-            self.weight.data.ones_()
-            self.bias.data.zeros_()
+            nn.init.ones_(self.weight)
+            nn.init.zeros_(self.bias)
 
     def _check_input_dim(self, input):
         if input.F.dim() != 2:
@@ -96,29 +96,22 @@ class SparseBatchNorm(nn.Module):
     def forward(self, input: SparseTensor) -> SparseTensor:
         self._check_input_dim(input)
 
-        if self.training:
-            result = sparse_batch_norm(
-                input,
-                weight=self.weight,
-                bias=self.bias,
-                running_mean=self.running_mean,
-                running_var=self.running_var,
-                training=True,
-                eps=self.eps,
-                momentum=self.momentum,
-            )
-            if self.track_running_stats:
-                self.num_batches_tracked += 1
-        else:
-            result = sparse_batch_norm(
-                input,
-                weight=self.weight,
-                bias=self.bias,
-                running_mean=self.running_mean,
-                running_var=self.running_var,
-                training=False,
-                eps=self.eps,
-            )
+        # Without running statistics, batch statistics are used even in eval
+        # mode (matches torch.nn.BatchNorm semantics).
+        bn_training = self.training or not self.track_running_stats
+
+        result = sparse_batch_norm(
+            input,
+            weight=self.weight,
+            bias=self.bias,
+            running_mean=self.running_mean,
+            running_var=self.running_var,
+            training=bn_training,
+            eps=self.eps,
+            momentum=self.momentum,
+        )
+        if self.training and self.track_running_stats:
+            self.num_batches_tracked += 1
 
         return result
 

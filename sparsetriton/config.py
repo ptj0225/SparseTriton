@@ -39,7 +39,7 @@ _STATE: dict = {
     "coords_dtype": torch.int16,
     "algo": ConvAlgo.PrecomputedNeighborGEMM,
     "h_tbl_factor": 1.5,
-    "h_tbl_max_probe_n": 16,
+    "h_tbl_max_probe_n": 128,
 }
 
 

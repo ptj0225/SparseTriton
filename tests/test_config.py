@@ -92,7 +92,7 @@ class TestHashTableFactor:
 
 class TestHashTableMaxProbe:
     def test_default(self):
-        assert get_h_table_max_p() == 16
+        assert get_h_table_max_p() == 128
 
     def test_set_int(self):
         set_h_table_max_p(32)

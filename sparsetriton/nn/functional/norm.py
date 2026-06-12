@@ -13,16 +13,18 @@ Example:
     >>> output = sparse_batch_norm(sp_tensor, running_mean=running_mean, running_var=running_var, training=False)
 """
 
+from typing import Optional
+
 import torch
 from sparsetriton import SparseTensor
 
 
 def sparse_batch_norm(
     tensor: SparseTensor,
-    weight: torch.Tensor | None = None,
-    bias: torch.Tensor | None = None,
-    running_mean: torch.Tensor | None = None,
-    running_var: torch.Tensor | None = None,
+    weight: Optional[torch.Tensor] = None,
+    bias: Optional[torch.Tensor] = None,
+    running_mean: Optional[torch.Tensor] = None,
+    running_var: Optional[torch.Tensor] = None,
     training: bool = True,
     eps: float = 1e-5,
     momentum: float = 0.1,
@@ -70,43 +72,59 @@ def sparse_batch_norm(
     num_channels = feats.shape[-1]
     device = feats.device
 
+    # Statistics are accumulated in float32 for half-precision inputs; the
+    # normalized output is cast back to the input dtype.
+    stat_dtype = torch.float32 if feats.dtype in (torch.float16, torch.bfloat16) else feats.dtype
+
     batch_idx = coords[:, 0].long()
 
     if training:
+        feats_stat = feats.to(stat_dtype)
+
         # Compute mean per batch and channel
-        sum_feats = torch.zeros(batch_size, num_channels, device=device)
-        sum_feats.index_add_(0, batch_idx, feats)
+        sum_feats = torch.zeros(batch_size, num_channels, device=device, dtype=stat_dtype)
+        sum_feats.index_add_(0, batch_idx, feats_stat)
 
         # Count points in each batch
-        counts = torch.bincount(batch_idx, minlength=batch_size).to(feats.dtype).view(-1, 1).clamp(min=1)
+        counts = torch.bincount(batch_idx, minlength=batch_size).to(stat_dtype).view(-1, 1).clamp(min=1)
         mean = sum_feats / counts  # (batch_size, num_channels)
 
         # Compute variance per batch and channel
-        feats_centered = feats - mean[batch_idx]
-        sum_sq_err = torch.zeros(batch_size, num_channels, device=device)
+        feats_centered = feats_stat - mean[batch_idx]
+        sum_sq_err = torch.zeros(batch_size, num_channels, device=device, dtype=stat_dtype)
         sum_sq_err.index_add_(0, batch_idx, feats_centered.pow(2))
         var = sum_sq_err / counts  # (batch_size, num_channels)
 
         # Update running statistics for inference
-        if running_mean is not None:
-            running_mean.copy_((1 - momentum) * running_mean + momentum * mean.mean(0))
-        if running_var is not None:
-            running_var.copy_((1 - momentum) * running_var + momentum * var.mean(0))
-    else:
-        # Use running statistics during inference
-        mean = running_mean
-        var = running_var
+        with torch.no_grad():
+            if running_mean is not None:
+                running_mean.copy_(
+                    (1 - momentum) * running_mean + momentum * mean.mean(0).to(running_mean.dtype)
+                )
+            if running_var is not None:
+                running_var.copy_(
+                    (1 - momentum) * running_var + momentum * var.mean(0).to(running_var.dtype)
+                )
 
-    curr_mean = mean[batch_idx] if training else mean
-    curr_var = var[batch_idx] if training else var
+        curr_mean = mean[batch_idx]
+        curr_var = var[batch_idx]
+    else:
+        if running_mean is None or running_var is None:
+            raise ValueError(
+                "sparse_batch_norm with training=False requires running_mean and "
+                "running_var. Either provide running statistics or call with "
+                "training=True to use batch statistics."
+            )
+        curr_mean = running_mean.to(stat_dtype)
+        curr_var = running_var.to(stat_dtype)
 
     # Normalize
-    normalized_feats = (feats - curr_mean) / torch.sqrt(curr_var + eps)
+    normalized_feats = (feats.to(stat_dtype) - curr_mean) / torch.sqrt(curr_var + eps)
 
     # Apply affine transformation
     if weight is not None:
-        normalized_feats *= weight
+        normalized_feats = normalized_feats * weight.to(stat_dtype)
     if bias is not None:
-        normalized_feats += bias
+        normalized_feats = normalized_feats + bias.to(stat_dtype)
 
-    return tensor.replace(normalized_feats)
+    return tensor.replace(normalized_feats.to(feats.dtype))

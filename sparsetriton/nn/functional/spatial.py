@@ -3,12 +3,15 @@
 This module provides functional implementations of pooling and
 upsampling operations for sparse tensors.
 
+These operations are implemented with Triton kernels and require tensors on
+a GPU (CUDA/ROCm) device.
+
 Example:
     >>> import torch
     >>> from sparsetriton import randn
     >>> from sparsetriton.nn.functional import sparse_pooling, sparse_upsample
-    >>> sp_tensor = randn((16, 16, 16), batch_size=2, nnz=10, channels=4, device="cpu")
-    >>> output = sparse_pooling(sp_tensor, kernel_size=2, padding=0, stride=2, mode="max")
+    >>> sp_tensor = randn((16, 16, 16), batch_size=2, nnz=10, channels=4, device="cuda")  # doctest: +SKIP
+    >>> output = sparse_pooling(sp_tensor, kernel_size=2, padding=0, stride=2, mode="max")  # doctest: +SKIP
 """
 
 from typing import Tuple
@@ -17,7 +20,7 @@ from sparsetriton import SparseTensor
 import triton
 import triton.language as tl
 from sparsetriton.utils.hash import flatten_coord, unflatten_coord
-from sparsetriton.utils import mask_spatial_range
+from sparsetriton.utils.utils import require_gpu
 
 
 # --- Sparse Pooling ---
@@ -26,21 +29,19 @@ from sparsetriton.utils import mask_spatial_range
 class SparsePoolingFunction(torch.autograd.Function):
     """Autograd function for sparse pooling operations."""
 
+    # NOTE: no @triton.autotune here. Autotuning benchmarks each config by
+    # launching the kernel repeatedly, and these kernels accumulate into
+    # their output buffers with atomics, so benchmark launches would corrupt
+    # the results (and the saved avg-pooling counts used by backward).
     @staticmethod
-    @triton.autotune(
-        configs=[
-            triton.Config({"BLOCK_SIZE": 128}, num_warps=4),
-            triton.Config({"BLOCK_SIZE": 256}, num_warps=8),
-        ],
-        key=["C"],
-    )
     @triton.jit
     def _sparse_pooling_forward_kernel(
         in_feats_ptr,
         out_feats_ptr,
         add_cnt_ptr,
+        src_ptr,
         map_ptr,
-        N_IN,
+        M,
         C,
         MODE: tl.constexpr,  # 0: max, 1: avg
         BLOCK_SIZE: tl.constexpr,
@@ -48,12 +49,16 @@ class SparsePoolingFunction(torch.autograd.Function):
     ):
         """Forward kernel for sparse pooling.
 
+        Processes (input voxel, output window) membership pairs: row m reads
+        input row src_ptr[m] and accumulates into output row map_ptr[m].
+
         Args:
-            in_feats_ptr: Input feature pointer
-            out_feats_ptr: Output feature pointer
-            add_cnt_ptr: Accumulation count pointer (for avg pooling)
-            map_ptr: Mapping from input to output indices
-            N_IN: Number of input points
+            in_feats_ptr: Input feature pointer (N_IN, C)
+            out_feats_ptr: Output feature pointer (N_OUT, C)
+            add_cnt_ptr: Accumulation count pointer (for avg pooling, float32)
+            src_ptr: Input row index per membership pair (M,)
+            map_ptr: Output row index per membership pair (M,)
+            M: Number of membership pairs
             C: Number of channels
             MODE: 0 for max pooling, 1 for avg pooling
             BLOCK_SIZE: Block size for processing
@@ -61,12 +66,16 @@ class SparsePoolingFunction(torch.autograd.Function):
         """
         pid = tl.program_id(0)
         offs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-        mask = offs < N_IN
+        active = offs < M
 
-        out_idx = tl.load(map_ptr + offs, mask=mask, other=-1)
-        active = (out_idx != -1) & mask
+        src = tl.load(src_ptr + offs, mask=active, other=0)
+        out_idx = tl.load(map_ptr + offs, mask=active, other=0)
 
-        in_base_ptr = in_feats_ptr + offs[:, None] * C
+        in_base_ptr = in_feats_ptr + src[:, None] * C
+
+        # Count each membership pair exactly once (not once per channel chunk).
+        if MODE == 1:
+            tl.atomic_add(add_cnt_ptr + out_idx, 1.0, mask=active)
 
         for c_start in range(0, C, BLOCK_C):
             c_offs = c_start + tl.arange(0, BLOCK_C)
@@ -81,9 +90,6 @@ class SparsePoolingFunction(torch.autograd.Function):
                 tl.atomic_max(target_ptr, val, mask=op_mask)
             elif MODE == 1:
                 tl.atomic_add(target_ptr, val, mask=op_mask)
-
-                add_val = tl.where(active, 1, 0)
-                tl.atomic_add(add_cnt_ptr + out_idx, add_val, active)
 
     @staticmethod
     def forward(
@@ -111,91 +117,120 @@ class SparsePoolingFunction(torch.autograd.Function):
         Returns:
             Tuple: (out_feats, out_coords, new_spatial_shape)
         """
-        new_spatial_shape = tuple((s - kernel_size + padding * 2) // stride + 1 for s in spatial_shape)
-
+        if mode not in ("max", "avg"):
+            raise ValueError(f"Unsupported mode: {mode}")
         if stride is None:
             stride = kernel_size
 
+        new_spatial_shape = tuple((s + 2 * padding - kernel_size) // stride + 1 for s in spatial_shape)
+
         device = in_coords.device
-
-        spatial_coords = in_coords[:, 1:]
-        out_spatial = (spatial_coords + padding - kernel_size // 2) // stride
-        out_coords_full = torch.cat([in_coords[:, :1], out_spatial], dim=1)
-
-        flat_coords_valid = flatten_coord(out_coords_full)
-        unique_flat, inverse_indices = torch.unique(flat_coords_valid, sorted=True, return_inverse=True)
-        unique_coords = unflatten_coord(unique_flat)
-
         N_IN, C = in_feats.shape
+        in_feats = in_feats.contiguous()
 
+        # An input voxel c (in padded space) belongs to every output window o with
+        #   o * stride <= c + padding <= o * stride + kernel_size - 1
+        # i.e. o in [ceil((c + padding - kernel_size + 1) / stride), (c + padding) // stride].
+        padded = in_coords[:, 1:].to(torch.int64) + padding  # (N_IN, 3)
+        o_max = torch.div(padded, stride, rounding_mode="floor")
+        o_min = torch.div(padded - kernel_size + stride, stride, rounding_mode="floor")
+
+        out_lims = torch.tensor(new_spatial_shape, device=device, dtype=torch.int64)
+        batch_col = in_coords[:, :1].to(torch.int64)
+        base_idx = torch.arange(N_IN, device=device)
+
+        # Enumerate up to n_off candidate windows per axis (1 when kernel_size <= stride).
+        n_off = (kernel_size - 1) // stride + 1
+        src_list, coord_list = [], []
+        for jx in range(n_off):
+            for jy in range(n_off):
+                for jz in range(n_off):
+                    j = torch.tensor([jx, jy, jz], device=device, dtype=torch.int64)
+                    o = o_max - j
+                    valid = ((o >= o_min) & (o >= 0) & (o < out_lims)).all(dim=1)
+                    if bool(valid.any()):
+                        src_list.append(base_idx[valid])
+                        coord_list.append(torch.cat([batch_col[valid], o[valid]], dim=1))
+
+        if src_list:
+            src_idx = torch.cat(src_list).contiguous()
+            out_coords_full = torch.cat(coord_list, dim=0)
+        else:
+            src_idx = base_idx[:0]
+            out_coords_full = torch.zeros((0, 4), device=device, dtype=torch.int64)
+
+        flat_coords = flatten_coord(out_coords_full)
+        unique_flat, inverse_indices = torch.unique(flat_coords, sorted=True, return_inverse=True)
+        unique_coords = unflatten_coord(unique_flat)
+        inverse_indices = inverse_indices.contiguous()
+
+        M = src_idx.shape[0]
         N_OUT = unique_coords.shape[0]
         out_feats = torch.empty((N_OUT, C), device=device, dtype=in_feats.dtype)
         add_cnt = None
-        mode_const = 0
         if mode == "max":
             out_feats.fill_(float("-inf"))
             mode_const = 0
-        elif mode == "avg":
-            out_feats.fill_(0.0)
-            add_cnt = torch.zeros((N_OUT, 1), device=device, dtype=in_feats.dtype)
-            mode_const = 1
         else:
-            raise ValueError(f"Unsupported mode: {mode}")
+            out_feats.fill_(0.0)
+            add_cnt = torch.zeros((N_OUT, 1), device=device, dtype=torch.float32)
+            mode_const = 1
 
-        grid = lambda meta: (triton.cdiv(N_IN, meta["BLOCK_SIZE"]),)
-        BLOCK_C = 64
-        if C < 64:
-            BLOCK_C = triton.next_power_of_2(C)
-        SparsePoolingFunction._sparse_pooling_forward_kernel[grid](
-            in_feats_ptr=in_feats,
-            out_feats_ptr=out_feats,
-            add_cnt_ptr=add_cnt,
-            map_ptr=inverse_indices,
-            N_IN=N_IN,
-            C=C,
-            MODE=mode_const,
-            BLOCK_C=BLOCK_C,
-        )
-        if mode == "avg":
-            out_feats /= add_cnt
+        if M > 0:
+            BLOCK_SIZE = 256
+            grid = (triton.cdiv(M, BLOCK_SIZE),)
+            BLOCK_C = 64
+            if C < 64:
+                BLOCK_C = triton.next_power_of_2(C)
+            SparsePoolingFunction._sparse_pooling_forward_kernel[grid](
+                in_feats_ptr=in_feats,
+                out_feats_ptr=out_feats,
+                add_cnt_ptr=add_cnt,
+                src_ptr=src_idx,
+                map_ptr=inverse_indices,
+                M=M,
+                C=C,
+                MODE=mode_const,
+                BLOCK_SIZE=BLOCK_SIZE,
+                BLOCK_C=BLOCK_C,
+                num_warps=4,
+            )
+        if mode == "avg" and N_OUT > 0:
+            out_feats /= add_cnt.to(out_feats.dtype)
 
-        ctx.save_for_backward(in_feats, inverse_indices, out_feats, add_cnt)
+        ctx.save_for_backward(in_feats, src_idx, inverse_indices, out_feats, add_cnt)
         ctx.mode = mode
+        ctx.M = M
         ctx.N_IN = N_IN
         return out_feats, unique_coords, new_spatial_shape
 
+    # NOTE: no @triton.autotune — see _sparse_pooling_forward_kernel.
     @staticmethod
-    @triton.autotune(
-        configs=[
-            triton.Config({"BLOCK_SIZE": 128}, num_warps=4),
-            triton.Config({"BLOCK_SIZE": 256}, num_warps=8),
-        ],
-        key=["C"],
-    )
     @triton.jit
     def _sparse_pooling_backward_kernel(
         grad_out_feats_ptr,
         grad_in_feats_ptr,
         in_feats_ptr,
         out_feats_ptr,
+        src_ptr,
         map_ptr,
         count_ptr,
-        N_IN,
+        M,
         C,
         MODE: tl.constexpr,
         BLOCK_SIZE: tl.constexpr,
         BLOCK_C: tl.constexpr,
     ):
-        """Backward kernel for sparse pooling."""
+        """Backward kernel for sparse pooling (per membership pair)."""
         pid = tl.program_id(0)
         offs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-        mask = offs < N_IN
+        active = offs < M
 
-        out_idx = tl.load(map_ptr + offs, mask=mask, other=-1)
-        active = (out_idx != -1) & mask
+        src = tl.load(src_ptr + offs, mask=active, other=0)
+        out_idx = tl.load(map_ptr + offs, mask=active, other=0)
 
-        in_base_ptr = in_feats_ptr + offs[:, None] * C
-        grad_in_base_ptr = grad_in_feats_ptr + offs[:, None] * C
+        in_base_ptr = in_feats_ptr + src[:, None] * C
+        grad_in_base_ptr = grad_in_feats_ptr + src[:, None] * C
         out_base_ptr = out_feats_ptr + out_idx[:, None] * C
         grad_out_base_ptr = grad_out_feats_ptr + out_idx[:, None] * C
 
@@ -218,40 +253,49 @@ class SparsePoolingFunction(torch.autograd.Function):
             elif MODE == 1:  # AVG
                 grad_val = grad_out / cnt
 
-            tl.atomic_add(grad_in_base_ptr + c_offs[None, :], grad_val, mask=op_mask)
+            tl.atomic_add(
+                grad_in_base_ptr + c_offs[None, :],
+                grad_val.to(grad_in_feats_ptr.dtype.element_ty),
+                mask=op_mask,
+            )
 
     @staticmethod
     def backward(ctx, grad_out_feats, grad_out_coords, grad_spatial_shape):
         """Backward pass for sparse pooling."""
         grad_out_feats = grad_out_feats.contiguous()
-        in_feats, map_tensor, out_feats, count = ctx.saved_tensors
+        in_feats, src_idx, map_tensor, out_feats, count = ctx.saved_tensors
         in_feats = in_feats.contiguous()
         out_feats = out_feats.contiguous()
         mode = ctx.mode
-        N_IN = ctx.N_IN
+        M = ctx.M
         C = in_feats.shape[1]
 
         grad_in = torch.zeros_like(in_feats)
 
-        grid = lambda meta: (triton.cdiv(N_IN, meta["BLOCK_SIZE"]),)
-        BLOCK_C = 64
-        if C < 64:
-            BLOCK_C = triton.next_power_of_2(C)
+        if M > 0:
+            BLOCK_SIZE = 256
+            grid = (triton.cdiv(M, BLOCK_SIZE),)
+            BLOCK_C = 64
+            if C < 64:
+                BLOCK_C = triton.next_power_of_2(C)
 
-        mode_const = 0 if mode == "max" else 1
+            mode_const = 0 if mode == "max" else 1
 
-        SparsePoolingFunction._sparse_pooling_backward_kernel[grid](
-            grad_out_feats_ptr=grad_out_feats,
-            grad_in_feats_ptr=grad_in,
-            in_feats_ptr=in_feats,
-            out_feats_ptr=out_feats,
-            map_ptr=map_tensor,
-            count_ptr=count if count is not None else map_tensor,
-            N_IN=N_IN,
-            C=C,
-            MODE=mode_const,
-            BLOCK_C=BLOCK_C,
-        )
+            SparsePoolingFunction._sparse_pooling_backward_kernel[grid](
+                grad_out_feats_ptr=grad_out_feats,
+                grad_in_feats_ptr=grad_in,
+                in_feats_ptr=in_feats,
+                out_feats_ptr=out_feats,
+                src_ptr=src_idx,
+                map_ptr=map_tensor,
+                count_ptr=count if count is not None else map_tensor,
+                M=M,
+                C=C,
+                MODE=mode_const,
+                BLOCK_SIZE=BLOCK_SIZE,
+                BLOCK_C=BLOCK_C,
+                num_warps=4,
+            )
 
         return grad_in, None, None, None, None, None, None
 
@@ -261,11 +305,14 @@ def sparse_pooling(
 ) -> SparseTensor:
     """Apply pooling operation to sparse tensor.
 
+    Requires a GPU (CUDA/ROCm) device; the operation is implemented with
+    Triton kernels.
+
     Args:
         input: Input sparse tensor
         kernel_size: Size of pooling kernel
         padding: Padding size
-        stride: Stride size
+        stride: Stride size (None uses kernel_size)
         mode: "max" for max pooling, "avg" for average pooling
 
     Returns:
@@ -275,11 +322,12 @@ def sparse_pooling(
         >>> import torch
         >>> from sparsetriton import randn
         >>> from sparsetriton.nn.functional import sparse_pooling
-        >>> sp_tensor = randn((16, 16, 16), batch_size=2, nnz=10, channels=4, device="cpu")
-        >>> output = sparse_pooling(sp_tensor, kernel_size=2, padding=0, stride=2, mode="max")
-        >>> isinstance(output, SparseTensor)
-        True
+        >>> sp_tensor = randn((16, 16, 16), batch_size=2, nnz=10, channels=4, device="cuda")  # doctest: +SKIP
+        >>> output = sparse_pooling(sp_tensor, kernel_size=2, padding=0, stride=2, mode="max")  # doctest: +SKIP
     """
+    if mode not in ("max", "avg"):
+        raise ValueError(f"Unsupported mode: {mode}")
+    require_gpu(input.F, "sparse_pooling")
     out_feats, out_coords, new_spatial_shape = SparsePoolingFunction.apply(
         input.F, input.C, input.spatial_shape, kernel_size, padding, stride, mode
     )
@@ -432,7 +480,7 @@ class SparseUpsampleFunction(torch.autograd.Function):
             N_OUT=N_OUT,
             BLOCK_C=BLOCK_C,
         )
-        new_spatial_shape = (s * scale_factor for s in spatial_shape)
+        new_spatial_shape = tuple(s * scale_factor for s in spatial_shape)
         return output_feats, output_coords, new_spatial_shape
 
     @staticmethod
@@ -511,6 +559,9 @@ def sparse_upsample(input: SparseTensor, scale_factor: int = None) -> SparseTens
     Each input voxel is replicated to scale_factor^3 output voxels
     in a cubic pattern.
 
+    Requires a GPU (CUDA/ROCm) device; the operation is implemented with
+    Triton kernels.
+
     Args:
         input: Input sparse tensor
         scale_factor: Upsampling factor (e.g., 2 for 2x upsampling)
@@ -522,11 +573,14 @@ def sparse_upsample(input: SparseTensor, scale_factor: int = None) -> SparseTens
         >>> import torch
         >>> from sparsetriton import randn
         >>> from sparsetriton.nn.functional import sparse_upsample
-        >>> sp_tensor = randn((16, 16, 16), batch_size=2, nnz=5, channels=4, device="cpu")
-        >>> output = sparse_upsample(sp_tensor, scale_factor=2)
-        >>> output.feats.shape[0] == sp_tensor.feats.shape[0] * 8  # 2^3 = 8
+        >>> sp_tensor = randn((16, 16, 16), batch_size=2, nnz=5, channels=4, device="cuda")  # doctest: +SKIP
+        >>> output = sparse_upsample(sp_tensor, scale_factor=2)  # doctest: +SKIP
+        >>> output.feats.shape[0] == sp_tensor.feats.shape[0] * 8  # 2^3 = 8  # doctest: +SKIP
         True
     """
+    require_gpu(input.F, "sparse_upsample")
+    if scale_factor is None:
+        raise ValueError("sparse_upsample requires an explicit integer scale_factor")
     output_feats, output_coords, new_spatial_shape = SparseUpsampleFunction.apply(
         input.F, input.C, input.spatial_shape, scale_factor
     )

@@ -1,7 +1,8 @@
 import torch
 from sparsetriton import SparseTensor
 from sparsetriton.utils.hash import HashTable
-from typing import *
+from sparsetriton.utils.utils import require_gpu
+from typing import Tuple, Union
 
 from .funcs import ConvHashOnTheFlyImplicitGEMM
 from .funcs.implicit_precomputed_gemm import ConvPrecomputedNeighborGEMM
@@ -96,8 +97,10 @@ def sparse_conv3d(
         stride (int or tuple, optional): Stride of the convolution. Defaults to 1.
         dilation (int or tuple, optional): Dilation of the convolution. Defaults to 1.
         padding (int or tuple, optional): Padding of the convolution. Defaults to 0.
-        submanifold (bool, optional): If True, performs a submanifold sparse convolution. Defaults to False.
+        transposed (bool, optional): If True, performs a transposed sparse convolution. Defaults to False.
+        submanifold (bool, optional): If True, performs a submanifold sparse convolution. Defaults to True.
     """
+    require_gpu(tensor.F, "sparse_conv3d")
     if isinstance(kernel_size, tuple):
         # Assuming cubic kernel for now, as build_out_coords takes an int
         assert kernel_size[0] == kernel_size[1] == kernel_size[2], "Only cubic kernels supported for now"
@@ -223,6 +226,8 @@ def sparse_conv3d(
                 tensor.spatial_shape,
                 s,
             )
+    else:
+        raise ValueError(f"Unsupported convolution algorithm: {algo!r}")
 
     if bias is not None:
         out_feats += bias

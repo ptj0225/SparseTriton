@@ -125,5 +125,5 @@ class TestHashTable:
     def test_insert_insufficient_capacity(self):
         table = HashTable(capacity=10, device="cpu")
         coords = torch.randint(0, 10, (20, 4), dtype=torch.int32)
-        with pytest.raises(AssertionError, match="capacity should be at least"):
+        with pytest.raises(AssertionError, match="capacity must be at least"):
             table.insert(coords)

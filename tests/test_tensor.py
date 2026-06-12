@@ -108,6 +108,27 @@ class TestSparseTensorMethods:
         assert "SparseTensor" in r
         assert "spatial_shape=" in r
 
+    def test_add_same_coords(self):
+        coords = torch.tensor([[0,1,2,3],[0,1,2,4],[0,1,3,3]])
+        sp1 = SparseTensor(torch.randn(3, 4), coords)
+        sp2 = sp1.replace(torch.randn(3, 4))
+        out = sp1 + sp2
+        torch.testing.assert_close(out.feats, sp1.feats + sp2.feats)
+        assert torch.equal(out.coords, sp1.coords)
+
+    def test_add_mismatched_coords_raises(self):
+        sp1 = SparseTensor(torch.randn(3, 4), torch.tensor([[0,1,2,3],[0,1,2,4],[0,1,3,3]]))
+        sp2 = SparseTensor(torch.randn(3, 4), torch.tensor([[0,1,2,3],[0,1,2,4],[0,2,3,3]]))
+        with pytest.raises(ValueError, match="identical"):
+            sp1 + sp2
+
+    def test_add_reordered_coords_raises(self):
+        coords = torch.tensor([[0,1,2,3],[0,1,2,4],[0,1,3,3]])
+        sp1 = SparseTensor(torch.randn(3, 4), coords)
+        sp2 = SparseTensor(torch.randn(3, 4), coords.flip(0))
+        with pytest.raises(ValueError, match="identical"):
+            sp1 + sp2
+
 
 class TestRandn:
     def test_basic(self):

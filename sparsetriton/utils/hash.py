@@ -531,7 +531,7 @@ class HashTable:
         """
         keys = keys.contiguous()
         N = keys.shape[0]
-        assert self.capacity >= keys.shape[0], "Hash table capacity should be at least twice the number of keys to ensure low collision rate."
+        assert self.capacity >= keys.shape[0], "Hash table capacity must be at least the number of keys."
         grid = lambda meta: (triton.cdiv(N, meta["BLOCK_SIZE"]),)
 
         build_hash_table_kernel[grid](
@@ -541,6 +541,7 @@ class HashTable:
             self.capacity,  # table_size
             N,  # N
             triton.next_power_of_2(N),
+            max_probe_step=get_h_table_max_p(),
         )
 
     def query(self, keys: torch.Tensor) -> torch.Tensor:
@@ -576,5 +577,6 @@ class HashTable:
             self.capacity,
             N,
             triton.next_power_of_2(N),
+            max_probe_step=get_h_table_max_p(),
         )
         return out_values
