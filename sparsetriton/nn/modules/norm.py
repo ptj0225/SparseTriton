@@ -27,12 +27,15 @@ class SparseBatchNorm(nn.Module):
     """Sparse-compatible batch normalization layer.
 
     Applies batch normalization to the features of a SparseTensor
-    while preserving the coordinate structure. Normalizes across
-    the batch dimension.
+    while preserving the coordinate structure.
 
-    Unlike nn.BatchNorm1d, this correctly computes per-batch statistics
-    using the batch indices from coordinates rather than treating each
-    sparse point as an independent sample.
+    By default this matches ``nn.BatchNorm1d`` over the (N, C) feature
+    matrix — all active points form one population, the convention used by
+    spconv and MinkowskiEngine. Set ``per_sample=True`` to instead compute
+    training statistics independently per batch sample (per batch index in
+    the coordinates); see
+    :func:`sparsetriton.nn.functional.norm.sparse_batch_norm` for the exact
+    semantics and caveats of that mode.
 
     Attributes:
         num_features: Number of features (channels)
@@ -40,6 +43,7 @@ class SparseBatchNorm(nn.Module):
         momentum: Momentum value for running stats
         affine: Whether to learn affine parameters (scale and shift)
         track_running_stats: Whether to track running statistics
+        per_sample: Whether training statistics are computed per batch sample
 
     Example:
         >>> import torch
@@ -54,13 +58,15 @@ class SparseBatchNorm(nn.Module):
         tensor(True)
     """
 
-    def __init__(self, num_features, eps=1e-5, momentum=0.1, affine=True, track_running_stats=True):
+    def __init__(self, num_features, eps=1e-5, momentum=0.1, affine=True,
+                 track_running_stats=True, per_sample=False):
         super().__init__()
         self.num_features = num_features
         self.eps = eps
         self.momentum = momentum
         self.affine = affine
         self.track_running_stats = track_running_stats
+        self.per_sample = per_sample
 
         if affine:
             self.weight = nn.Parameter(torch.ones(num_features))
@@ -110,6 +116,7 @@ class SparseBatchNorm(nn.Module):
             training=bn_training,
             eps=self.eps,
             momentum=self.momentum,
+            per_sample=self.per_sample,
         )
         if self.training and self.track_running_stats:
             self.num_batches_tracked += 1

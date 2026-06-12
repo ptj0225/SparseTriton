@@ -39,6 +39,55 @@ class TestSparseBatchNorm:
         expected = sp.feats * 2.0 + 1.0
         torch.testing.assert_close(out.feats, expected, atol=1e-4, rtol=1e-4)
 
+    def test_default_matches_batchnorm1d_training(self):
+        torch.manual_seed(0)
+        sp = randn((16, 16, 16), batch_size=3, nnz=200, channels=4, device="cpu")
+        ref = torch.nn.BatchNorm1d(4)
+        rm, rv = torch.zeros(4), torch.ones(4)
+        out = sparse_batch_norm(
+            sp, weight=ref.weight, bias=ref.bias,
+            running_mean=rm, running_var=rv, training=True,
+        )
+        expected = ref(sp.feats.detach())
+        torch.testing.assert_close(out.feats.detach(), expected.detach(), atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(rm, ref.running_mean)
+        torch.testing.assert_close(rv, ref.running_var)
+
+    def test_default_matches_batchnorm1d_eval(self):
+        torch.manual_seed(1)
+        sp = randn((16, 16, 16), batch_size=2, nnz=100, channels=4, device="cpu")
+        ref = torch.nn.BatchNorm1d(4).eval()
+        with torch.no_grad():
+            ref.running_mean.normal_()
+            ref.running_var.uniform_(0.5, 2.0)
+        out = sparse_batch_norm(
+            sp, weight=ref.weight, bias=ref.bias,
+            running_mean=ref.running_mean.clone(), running_var=ref.running_var.clone(),
+            training=False,
+        )
+        torch.testing.assert_close(out.feats.detach(), ref(sp.feats.detach()).detach(), atol=1e-5, rtol=1e-5)
+
+    def test_default_fp16(self):
+        torch.manual_seed(2)
+        sp = randn((16, 16, 16), batch_size=2, nnz=100, channels=4, device="cpu").half()
+        out = sparse_batch_norm(sp, running_mean=torch.zeros(4), running_var=torch.ones(4), training=True)
+        assert out.feats.dtype == torch.float16
+        ref = torch.nn.BatchNorm1d(4, affine=False)(sp.feats.detach().float())
+        torch.testing.assert_close(out.feats.detach().float(), ref, atol=1e-2, rtol=1e-2)
+
+    def test_per_sample_normalizes_each_sample(self):
+        torch.manual_seed(3)
+        sp = randn((16, 16, 16), batch_size=2, nnz=200, channels=4, device="cpu")
+        # Shift sample 1 far away; per-sample mode should still normalize it.
+        feats = sp.feats.detach().clone()
+        feats[sp.coords[:, 0] == 1] += 100.0
+        sp = sp.replace(feats)
+        out = sparse_batch_norm(sp, training=True, per_sample=True)
+        for b in range(2):
+            sample_feats = out.feats[sp.coords[:, 0] == b]
+            torch.testing.assert_close(sample_feats.mean(0), torch.zeros(4), atol=1e-4, rtol=0)
+            torch.testing.assert_close(sample_feats.var(0, unbiased=False), torch.ones(4), atol=1e-3, rtol=1e-3)
+
 
 class TestSparsePooling:
     @pytest.mark.parametrize("mode", ["max", "avg"])

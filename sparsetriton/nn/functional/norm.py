@@ -16,6 +16,7 @@ Example:
 from typing import Optional
 
 import torch
+import torch.nn.functional as F
 
 from sparsetriton import SparseTensor
 
@@ -29,12 +30,24 @@ def sparse_batch_norm(
     training: bool = True,
     eps: float = 1e-5,
     momentum: float = 0.1,
+    per_sample: bool = False,
 ) -> SparseTensor:
     """Apply batch normalization to sparse tensor features.
 
-    Normalizes features across the batch dimension separately for each
-    channel. During training, computes batch statistics. During inference,
-    uses running statistics.
+    By default (``per_sample=False``) statistics are computed over **all**
+    active points as a single population, exactly matching
+    ``nn.BatchNorm1d`` applied to the (N, C) feature matrix. This is the
+    convention used by spconv and MinkowskiEngine, so models port over
+    without behavioral changes, and train/eval normalization is consistent.
+
+    With ``per_sample=True``, training-time statistics are computed
+    independently per batch sample (per batch index in the coordinates):
+    ``y_i = (x_i - mean_b(i)) / sqrt(var_b(i) + eps)`` where ``b(i)`` is the
+    sample the point belongs to. Running statistics are updated with the
+    unweighted average of the per-sample statistics, and inference still
+    normalizes with the global running statistics — so train/eval behavior
+    differs when sample distributions differ. Use this only if you
+    explicitly want per-sample normalization.
 
     Args:
         tensor: Input sparse tensor
@@ -45,6 +58,8 @@ def sparse_batch_norm(
         training: Whether to compute batch statistics (True) or use running stats (False)
         eps: Small value for numerical stability
         momentum: Momentum for updating running statistics
+        per_sample: Compute training statistics per batch sample instead of
+            over the whole point population (default False)
 
     Returns:
         SparseTensor: Normalized sparse tensor with same coordinates
@@ -76,6 +91,25 @@ def sparse_batch_norm(
     # Statistics are accumulated in float32 for half-precision inputs; the
     # normalized output is cast back to the input dtype.
     stat_dtype = torch.float32 if feats.dtype in (torch.float16, torch.bfloat16) else feats.dtype
+
+    if not per_sample:
+        if not training and (running_mean is None or running_var is None):
+            raise ValueError(
+                "sparse_batch_norm with training=False requires running_mean and "
+                "running_var. Either provide running statistics or call with "
+                "training=True to use batch statistics."
+            )
+        normalized = F.batch_norm(
+            feats.to(stat_dtype),
+            running_mean,
+            running_var,
+            weight=weight.to(stat_dtype) if weight is not None else None,
+            bias=bias.to(stat_dtype) if bias is not None else None,
+            training=training,
+            momentum=momentum,
+            eps=eps,
+        )
+        return tensor.replace(normalized.to(feats.dtype))
 
     batch_idx = coords[:, 0].long()
 
