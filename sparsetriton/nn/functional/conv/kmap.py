@@ -1,7 +1,7 @@
 import torch
 import triton
 import triton.language as tl
-from sparsetriton.utils.hash import hash_coords_kernel, hash_coords_kernel2, get_probe_offsets_impl
+from sparsetriton.utils.hash import hash_coords_kernel, flatten_coords_kernel, get_probe_offsets_impl
 from sparsetriton.utils import mask_spatial_range
 from typing import *
 
@@ -76,7 +76,7 @@ def filter_unique_kernel(
 
     # Compress coordinates to 64-bit key
     h = hash_coords_kernel(b, x, y, z)
-    k = hash_coords_kernel2(b, x, y, z)
+    k = flatten_coords_kernel(b, x, y, z)
 
     is_unique = tl.zeros((BLOCK_SIZE,), dtype=tl.int1)
     active = mask
@@ -85,7 +85,7 @@ def filter_unique_kernel(
         curr_h = get_probe_offsets_impl(
             h, step, table_size
         )
-        cmp_val = tl.where(active, tl.cast(-1, tl.int32), tl.cast(-2, tl.int32))
+        cmp_val = tl.where(active, tl.cast(-1, tl.int64), tl.cast(-2, tl.int64))
         old = tl.atomic_cas(hash_keys_ptr + curr_h, cmp_val, k)
         
         is_unique = is_unique | (active & (old == -1))
@@ -271,7 +271,7 @@ def _build_out_coords_normal(
         chunk_size = K_N
     
     hash_table_size = N * K_N * 2
-    global_hash_keys = torch.full((hash_table_size,), -1, dtype=torch.int32, device=device)
+    global_hash_keys = torch.full((hash_table_size,), -1, dtype=torch.int64, device=device)
     src_coords = in_coords
     
     out_coords_list = []
@@ -392,7 +392,7 @@ def _build_out_coords_transposed(
         chunk_size = K_N
 
     hash_table_size = N * K_N * 2
-    global_hash_keys = torch.full((hash_table_size,), -1, dtype=torch.int32, device=device)
+    global_hash_keys = torch.full((hash_table_size,), -1, dtype=torch.int64, device=device)
 
     out_coords_list = []
     for i in range(0, len(expand_offsets), chunk_size):

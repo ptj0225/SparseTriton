@@ -1,7 +1,7 @@
 import triton
 import triton.language as tl
 import torch
-from sparsetriton.utils.hash import query_hash_table_impl, hash_coords_kernel, hash_coords_kernel2
+from sparsetriton.utils.hash import query_hash_table_impl, hash_coords_kernel, flatten_coords_kernel
 
 _ROCM_MODE = torch.version.hip is not None
 
@@ -112,7 +112,7 @@ def implicit_gemm_hash_on_fly_fwd_kernel(
         curr_y = y * lookup_stride - dy  # (BLOCK_SIZE_N,)
         curr_z = z * lookup_stride - dz  # (BLOCK_SIZE_N,)
         hashes = hash_coords_kernel(b, curr_x, curr_y, curr_z)  # (BLOCK_SIZE_N,)
-        keys = hash_coords_kernel2(b, curr_x, curr_y, curr_z)  # (BLOCK_SIZE_N,)
+        keys = flatten_coords_kernel(b, curr_x, curr_y, curr_z)  # (BLOCK_SIZE_N,)
         in_indices = query_hash_table_impl(
             hashes,
             keys,
@@ -204,7 +204,7 @@ def implicit_gemm_bwd_feat_kernel(
         curr_z = z * lookup_stride - dz  # (BLOCK_SIZE_N,)
         
         hashes = hash_coords_kernel(b, curr_x, curr_y, curr_z)  # (BLOCK_SIZE_N,)
-        keys = hash_coords_kernel2(b, curr_x, curr_y, curr_z)  # (BLOCK_SIZE_N,)
+        keys = flatten_coords_kernel(b, curr_x, curr_y, curr_z)  # (BLOCK_SIZE_N,)
         in_indices = query_hash_table_impl(
             hashes, keys, hash_table_keys_ptr, hash_table_vals_ptr,
             table_size, off_n, N, BLOCK_SIZE_N
@@ -299,7 +299,7 @@ def implicit_gemm_bwd_weight_kernel(
     curr_z = z * lookup_stride - dz  # (BLOCK_SIZE_N,)
     
     hashes = hash_coords_kernel(b, curr_x, curr_y, curr_z)  # (BLOCK_SIZE_N,)
-    keys = hash_coords_kernel2(b, curr_x, curr_y, curr_z)  # (BLOCK_SIZE_N,)
+    keys = flatten_coords_kernel(b, curr_x, curr_y, curr_z)  # (BLOCK_SIZE_N,)
     in_indices = query_hash_table_impl(
         hashes, keys, hash_table_keys_ptr, hash_table_vals_ptr,
         table_size, off_n, N, BLOCK_SIZE_N

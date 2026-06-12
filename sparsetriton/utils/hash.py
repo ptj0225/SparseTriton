@@ -47,10 +47,10 @@ def flatten_coord(coords: torch.Tensor) -> torch.Tensor:
         True
     """
     return (
-        (coords[:, 0].to(torch.int64) << 48)
-        | (coords[:, 1].to(torch.int64) << 32)
-        | (coords[:, 2].to(torch.int64) << 16)
-        | coords[:, 3].to(torch.int64)
+        ((coords[:, 0].to(torch.int64) & 0xFFFF) << 48)
+        | ((coords[:, 1].to(torch.int64) & 0xFFFF) << 32)
+        | ((coords[:, 2].to(torch.int64) & 0xFFFF) << 16)
+        | (coords[:, 3].to(torch.int64) & 0xFFFF)
     )
 
 
@@ -116,8 +116,10 @@ def hash_coords(coords: torch.Tensor) -> torch.Tensor:
 @triton.jit
 def hash_coords_kernel(b, x, y, z):
     """Triton kernel for hashing 4D coordinates.
-    
-    Optimized version using bit mixing for faster computation.
+
+    Uses the same prime-multiplication spatial hash as the Python-side
+    ``hash_coords`` so both produce well-distributed probe start positions
+    even for coordinates beyond 255 (e.g. LiDAR-scale grids).
 
     Args:
         b: Batch indices
@@ -126,29 +128,9 @@ def hash_coords_kernel(b, x, y, z):
         z: Z coordinates
 
     Returns:
-        int32: Hashed value
+        int32: Hashed value (non-negative)
     """
-    # Simple bit mixing - faster than prime multiplication
-    h = (b.to(tl.int32) << 24) ^ (x.to(tl.int32) << 16) ^ (y.to(tl.int32) << 8) ^ z.to(tl.int32)
-    return h & 0x7FFFFFFF
-
-
-@triton.jit
-def hash_coords_kernel2(b, x, y, z):
-    """Alternative hash for collision detection.
-    
-    Uses full-range bit mixing instead of 8-bit truncation.
-
-    Args:
-        b: Batch indices
-        x: X coordinates
-        y: Y coordinates
-        z: Z coordinates
-
-    Returns:
-        int32: Hashed value
-    """
-    h = (b.to(tl.int32) * 1000003) ^ (x.to(tl.int32) * 100003) ^ (y.to(tl.int32) * 10007) ^ z.to(tl.int32)
+    h = (x.to(tl.int32) * 73856093) ^ (y.to(tl.int32) * 19349663) ^ (z.to(tl.int32) * 83492791) ^ (b.to(tl.int32) * 1000003)
     return h & 0x7FFFFFFF
 
 
@@ -157,7 +139,8 @@ def flatten_coords_kernel(b, x, y, z):
     """Triton kernel for flattening 4D coordinates.
 
     Packs (batch, x, y, z) into a 64-bit integer with full 16-bit
-    allocation for each dimension.
+    allocation for each dimension. Fields are masked to 16 bits so
+    negative inputs cannot sign-extend into neighboring fields.
 
     Args:
         b: Batch indices
@@ -168,7 +151,12 @@ def flatten_coords_kernel(b, x, y, z):
     Returns:
         int64: Flattened coordinate
     """
-    return (b.to(tl.int64) << 48) | (x.to(tl.int64) << 32) | (y.to(tl.int64) << 16) | z.to(tl.int64)
+    return (
+        ((b.to(tl.int64) & 0xFFFF) << 48)
+        | ((x.to(tl.int64) & 0xFFFF) << 32)
+        | ((y.to(tl.int64) & 0xFFFF) << 16)
+        | (z.to(tl.int64) & 0xFFFF)
+    )
 
 
 @triton.jit
@@ -198,12 +186,14 @@ def get_probe_offsets_impl(hashes, probe_step, table_size):
         triton.Config({"BLOCK_SIZE": 1024}, num_warps=8),
     ],
     key=["tune_N"],
+    reset_to_zero=["fail_count_ptr"],
 )
 @triton.jit
 def build_hash_table_kernel(
     coords_ptr,
     hash_keys_ptr,
     hash_vals_ptr,
+    fail_count_ptr,
     table_size,
     N,
     tune_N,
@@ -212,14 +202,17 @@ def build_hash_table_kernel(
 ):
     """Build a hash table mapping packed coordinates to voxel indices.
 
-    Uses linear probing for collision resolution. Each coordinate gets
-    hashed, and we probe until finding an empty slot or an existing
-    entry with the same key.
+    Uses linear probing for collision resolution. Keys are the full
+    64-bit packed coordinates, so distinct coordinates can never alias
+    each other. Coordinates that cannot be inserted within
+    max_probe_step probes are counted in fail_count_ptr so the host can
+    detect the failure instead of silently dropping entries.
 
     Args:
         coords_ptr: Pointer to coordinate data (N, 4) flattened
-        hash_keys_ptr: Pointer to hash table keys array
+        hash_keys_ptr: Pointer to hash table keys array (int64)
         hash_vals_ptr: Pointer to hash table values array
+        fail_count_ptr: Pointer to a single int32 insertion-failure counter
         table_size: Size of the hash table
         N: Number of coordinates to insert
         tune_N: Autotuning key
@@ -237,14 +230,14 @@ def build_hash_table_kernel(
     z = tl.load(coords_ptr + coords_base_idx + 3, mask=mask)
 
     hashes = hash_coords_kernel(b, x, y, z)
-    keys = hash_coords_kernel2(b, x, y, z)
+    keys = flatten_coords_kernel(b, x, y, z)
 
     active_mask = mask
 
     probe_step = 0
     while (tl.max(active_mask.to(tl.int32), axis=0) > 0) & (probe_step < max_probe_step):
         curr_hash = get_probe_offsets_impl(hashes, probe_step, table_size)
-        compare_vals = tl.where(active_mask, -1, -2)
+        compare_vals = tl.where(active_mask, tl.cast(-1, tl.int64), tl.cast(-2, tl.int64))
         old_key = tl.atomic_cas(hash_keys_ptr + curr_hash, compare_vals, keys)
 
         # Success if slot was empty (-1) or already had our key
@@ -257,6 +250,10 @@ def build_hash_table_kernel(
         active_mask = active_mask & (~success)
         probe_step += 1
 
+    num_failed = tl.sum(active_mask.to(tl.int32), axis=0)
+    if num_failed > 0:
+        tl.atomic_add(fail_count_ptr, num_failed)
+
 
 @triton.jit
 def query_hash_table_impl(
@@ -268,15 +265,15 @@ def query_hash_table_impl(
     the coordinate doesn't exist.
 
     Args:
-        hashes: Base hash values
-        keys: Hash keys to match
-        table_keys_ptr: Pointer to hash table keys array
+        hashes: Base hash values (probe start positions)
+        keys: 64-bit packed coordinate keys to match
+        table_keys_ptr: Pointer to hash table keys array (int64)
         table_values_ptr: Pointer to hash table values array
         table_size: Size of the hash table
         idx: Thread indices
         N: Number of queries
         BLOCK_SIZE: Block size
-        max_probe_step: Maximum number of probe attempts (default: 32)
+        max_probe_step: Maximum number of probe attempts (default: 128)
 
     Returns:
         Tensor of found indices (-1 if not found)
@@ -349,8 +346,8 @@ def query_hash_table_kernel(
     y = tl.load(coords_ptr + coords_base_idx + 2, mask=mask)
     z = tl.load(coords_ptr + coords_base_idx + 3, mask=mask)
 
-    hash = hash_coords_kernel(b, x, y, z) % table_size
-    keys = hash_coords_kernel2(b, x, y, z)
+    hash = hash_coords_kernel(b, x, y, z)
+    keys = flatten_coords_kernel(b, x, y, z)
     query_out = query_hash_table_impl(
         hashes=hash,
         keys=keys,
@@ -370,10 +367,12 @@ class HashTable:
     """GPU-accelerated hash table for sparse coordinate lookups.
 
     Uses Triton kernels for fast insertion and query operations on GPU.
-    Implements linear probing for collision resolution.
+    Implements linear probing for collision resolution. Keys are the
+    full 64-bit packed coordinates, so lookups are exact (no hash
+    collision between distinct coordinates).
 
     Attributes:
-        table_keys: Array of hash keys (int32)
+        table_keys: Array of packed coordinate keys (int64)
         table_values: Array of values (voxel indices) (int32)
 
     Example:
@@ -425,7 +424,7 @@ class HashTable:
             assert table_keys.shape == table_values.shape, "table_keys and table_values must have the same shape."
             self.table_keys, self.table_values = table_keys, table_values
         else:
-            self.table_keys = torch.full((capacity,), -1, dtype=torch.int32, device=device)
+            self.table_keys = torch.full((capacity,), -1, dtype=torch.int64, device=device)
             self.table_values = torch.full((capacity,), -1, dtype=torch.int32, device=device)
 
     @property
@@ -521,6 +520,10 @@ class HashTable:
 
         Raises:
             AssertionError: If capacity is less than number of keys
+            RuntimeError: If some coordinates could not be inserted within
+                the probe limit (table too crowded). Increase the table
+                size factor (``sparsetriton.config.set_h_table_f``) or the
+                probe limit (``set_h_table_max_p``).
 
         Example:
             >>> import torch
@@ -532,17 +535,27 @@ class HashTable:
         keys = keys.contiguous()
         N = keys.shape[0]
         assert self.capacity >= keys.shape[0], "Hash table capacity must be at least the number of keys."
+        fail_count = torch.zeros((1,), dtype=torch.int32, device=self.device)
         grid = lambda meta: (triton.cdiv(N, meta["BLOCK_SIZE"]),)
 
         build_hash_table_kernel[grid](
             keys,  # coords_ptr
             self.table_keys,  # hash_keys_ptr
             self.table_values,  # hash_vals_ptr
+            fail_count,  # fail_count_ptr
             self.capacity,  # table_size
             N,  # N
             triton.next_power_of_2(N),
             max_probe_step=get_h_table_max_p(),
         )
+        num_failed = int(fail_count.item())
+        if num_failed > 0:
+            raise RuntimeError(
+                f"HashTable.insert failed to place {num_failed} of {N} coordinates within "
+                f"{get_h_table_max_p()} probes (capacity={self.capacity}). Increase the table size "
+                "factor with sparsetriton.config.set_h_table_f() or the probe limit with "
+                "sparsetriton.config.set_h_table_max_p()."
+            )
 
     def query(self, keys: torch.Tensor) -> torch.Tensor:
         """Query the hash table for coordinate indices.
